@@ -275,7 +275,8 @@ and redeemed tokens.
   verifying a token.
 - **Actions** lists recent actions with pass counts.
 - **Recent verdicts** lists the latest checks with time, action, mode, score,
-  result, reasons, and truncated keyed address hash.
+  result, scoring detections (category and reason), and truncated keyed
+  address hash.
 
 See [Klyro Captcha](captcha.md) for the widget API, endpoints, scoring, and
 limits.

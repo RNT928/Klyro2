@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -568,6 +569,45 @@ std::string WebHostname(const httplib::Request& request)
                              request.get_header_value("Host"));
 }
 
+std::string LowerHeaderName(std::string value)
+{
+    for (char& ch : value)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return value;
+}
+
+std::map<std::string, std::string> RequestHeaderMap(const httplib::Request& request)
+{
+    std::map<std::string, std::string> headers;
+    for (const auto& item : request.headers)
+    {
+        const std::string key = LowerHeaderName(item.first);
+        if (headers.find(key) == headers.end())
+            headers[key] = item.second;
+    }
+    return headers;
+}
+
+bool CaptchaPeerTrusted()
+{
+    const char* raw = std::getenv("KLYRO_CAPTCHA_UNTRUSTED_PEER");
+    if (raw == nullptr)
+        return true;
+    std::string value = LowerHeaderName(raw);
+    return !(value == "1" || value == "true" || value == "yes" || value == "on");
+}
+
+Captcha::RequestInfo BuildCaptchaRequest(const httplib::Request& request)
+{
+    Captcha::RequestInfo info;
+    info.ip = ClientAddress(request);
+    info.userAgent = request.get_header_value("User-Agent");
+    info.hostname = WebHostname(request);
+    info.headers = RequestHeaderMap(request);
+    info.peerTrusted = CaptchaPeerTrusted();
+    return info;
+}
+
 std::string RequestCaptchaToken(const httplib::Request& request, const Json& body)
 {
     const std::string header = request.get_header_value("X-Klyro-Captcha-Token");
@@ -839,7 +879,8 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         response.set_content(botDetectionScript, "text/javascript; charset=utf-8");
         return;
     }
-    if (method == "GET" && path == "/klyro-captcha.js")
+    if (method == "GET" && (path == "/klyro-captcha.js" || path == "/turnstile/v0/api.js" ||
+                            path == "/1/api.js" || path == "/recaptcha/api.js"))
     {
         response.set_header("Cache-Control", "no-cache");
         response.set_header("X-Content-Type-Options", "nosniff");
@@ -915,6 +956,13 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                          {"score", "/api/v1/captcha/score"},
                          {"tokenVerify", "/api/v1/captcha/token/verify"},
                          {"siteverify", "/api/v1/captcha/siteverify"}}},
+            {"captchaCompat", {{"challenge", "/api/pow/challenge"},
+                               {"verify", "/api/verify"},
+                               {"score", "/api/score"},
+                               {"tokenVerify", "/api/token/verify"},
+                               {"siteverify", "/siteverify"},
+                               {"turnstileSiteverify", "/turnstile/v0/siteverify"},
+                               {"recaptchaSiteverify", "/recaptcha/api/siteverify"}}},
             {"captchaAdmin", {{"settings", "/api/v1/admin/captcha"},
                               {"verdicts", "/api/v1/admin/captcha/verdicts"},
                               {"rotateSecret", "/api/v1/admin/captcha/rotate-secret"}}},
@@ -994,38 +1042,44 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         Success(response, Captcha::PublicConfig(db));
         return;
     }
-    if (method == "GET" && path == "/api/v1/captcha/challenge")
+    if (method == "GET" && (path == "/api/v1/captcha/challenge" || path == "/api/pow/challenge"))
     {
         const std::string siteKey = request.has_param("siteKey")
             ? request.get_param_value("siteKey") : std::string();
+        const std::string versions = request.has_param("protocolVersions")
+            ? request.get_param_value("protocolVersions") : std::string();
+        response.set_header("Cache-Control", "no-store");
         RespondApi(response, Captcha::Challenge(db, captchaRuntime, ClientAddress(request),
-                                                siteKey, WebHostname(request)));
+                                                siteKey, versions));
         return;
     }
     if (method == "POST" && (path == "/api/v1/captcha/verify" ||
-                             path == "/api/v1/captcha/score"))
+                             path == "/api/v1/captcha/score" ||
+                             path == "/api/verify" || path == "/api/score"))
     {
         const Json body = ReadBody(request);
         if (!body.is_object())
         {
-            Error(response, 400, "Request body must be a JSON object");
+            Error(response, 400, "Invalid request body");
             return;
         }
-        RespondApi(response, Captcha::Verify(db, captchaRuntime, body, ClientAddress(request),
-                                             request.get_header_value("User-Agent"),
-                                             WebHostname(request),
-                                             path == "/api/v1/captcha/score"));
+        const bool scoreOnly = path == "/api/v1/captcha/score" || path == "/api/score";
+        RespondApi(response, Captcha::Verify(db, captchaRuntime, body,
+                                             BuildCaptchaRequest(request), scoreOnly));
         return;
     }
-    if (method == "POST" && path == "/api/v1/captcha/token/verify")
+    if (method == "POST" && (path == "/api/v1/captcha/token/verify" || path == "/api/token/verify"))
     {
         RespondApi(response, Captcha::TokenVerify(db, captchaRuntime, ReadBody(request)));
         return;
     }
-    if (method == "POST" && path == "/api/v1/captcha/siteverify")
+    if (method == "POST" && (path == "/api/v1/captcha/siteverify" ||
+                             path == "/turnstile/v0/siteverify" ||
+                             path == "/recaptcha/api/siteverify" || path == "/siteverify"))
     {
         RespondApi(response, Captcha::SiteVerify(
-            db, captchaRuntime, request.get_header_value("Content-Type"), request.body));
+            db, captchaRuntime, request.get_header_value("Content-Type"), request.body,
+            path == "/recaptcha/api/siteverify"));
         return;
     }
 
