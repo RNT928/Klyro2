@@ -1,6 +1,12 @@
 #include "ApiServer.h"
 
+#include "Captcha.h"
+#include "AgentIdentity.h"
+#include "AiDetections.h"
 #include "Database.h"
+#include "Decoys.h"
+#include "EdgeSensor.h"
+#include "ResponseActions.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -11,13 +17,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <regex>
@@ -413,6 +422,360 @@ std::string LoadWebPage(const std::filesystem::path& webDirectory,
     return page;
 }
 
+// Bot detection scoring. Keep this table in sync with WEIGHTS in
+// server/web/bot-detection.js.
+int BotFlagWeight(const std::string& flag)
+{
+    static const std::map<std::string, int> weights{
+        {"webdriver", 40},
+        {"automation_framework", 35},
+        {"headless", 25},
+        {"ai_crawler", 50},
+        {"mouse_low_count", 25},
+        {"mouse_linear_path", 20},
+        {"mouse_constant_velocity", 15},
+        {"mouse_instant_movements", 15},
+        {"mouse_grid_aligned", 10},
+        {"click_instant", 30},
+        {"click_no_pre_move", 20},
+        {"click_ghost", 45},
+        {"scroll_constant_speed", 15},
+        {"synthetic_mouse_move", 40},
+        {"synthetic_click", 35},
+        {"webgl_software", 30},
+        {"webgl_no_unmasked", 25},
+        {"webgl_unavailable", 20},
+        {"webgl_low_extensions", 15},
+        {"audio_zero", 20},
+        {"audio_mocked", 25},
+        {"audio_unavailable", 15},
+        {"audio_timeout", 10},
+        {"canvas_unavailable", 20},
+        {"canvas_blocked", 15},
+        {"cdp_artifact", 40},
+        {"messagechannel_failure", 10},
+        {"chrome_missing_object", 10},
+        {"chrome_missing_app", 10},
+        {"chrome_missing_loadtimes", 10},
+        {"permission_inconsistency", 20},
+        {"iframe_webdriver_true", 40},
+        {"iframe_no_chrome", 25},
+        {"iframe_other_mismatch", 10},
+        {"ai_extension_assistant", 15},
+        {"ai_writing_extension", 10},
+        {"ai_other_signal", 8},
+        {"mutation_observer_modified", 5},
+        {"claude_extension", 15},
+        {"chatgpt_extension", 15},
+        {"copilot_extension", 15},
+        {"gemini_extension", 15},
+        {"perplexity_extension", 15},
+        {"monica_extension", 10},
+        {"jasper_extension", 10},
+        {"writesonic_extension", 10},
+        {"merlin_extension", 10},
+        {"sider_extension", 10},
+        {"maxai_extension", 10},
+        {"generic_ai_extension", 8},
+        {"ai_context_menu", 8},
+        {"modified_mutation_observer", 5},
+        {"wrapped_fetch", 0},
+        {"wrapped_xhr", 0},
+        {"ghost_clicks", 45},
+        {"instant_clicks", 30},
+        {"clicks_no_pre_movement", 25},
+        {"extension_click", 40},
+        {"extension_click_ratio", 25},
+        {"honeypot", 60},
+    };
+    const auto found = weights.find(flag);
+    return found == weights.end() ? 0 : found->second;
+}
+
+bool IsKnownBotFlag(const std::string& flag)
+{
+    static const std::set<std::string> knownFlags{
+        "webdriver", "automation_framework", "headless", "ai_crawler",
+        "mouse_low_count", "mouse_linear_path", "mouse_constant_velocity",
+        "mouse_instant_movements", "mouse_grid_aligned", "click_instant",
+        "click_no_pre_move", "click_ghost", "scroll_constant_speed",
+        "synthetic_mouse_move", "synthetic_click", "webgl_software",
+        "webgl_no_unmasked", "webgl_unavailable", "webgl_low_extensions",
+        "audio_zero", "audio_mocked", "audio_unavailable", "audio_timeout",
+        "canvas_unavailable", "canvas_blocked", "cdp_artifact",
+        "messagechannel_failure", "chrome_missing_object", "chrome_missing_app",
+        "chrome_missing_loadtimes", "permission_inconsistency",
+        "iframe_webdriver_true", "iframe_no_chrome", "iframe_other_mismatch",
+        "ai_extension_assistant", "ai_writing_extension", "ai_other_signal",
+        "mutation_observer_modified", "claude_extension", "chatgpt_extension",
+        "copilot_extension", "gemini_extension", "perplexity_extension",
+        "monica_extension", "jasper_extension", "writesonic_extension",
+        "merlin_extension", "sider_extension", "maxai_extension",
+        "generic_ai_extension", "ai_context_menu", "modified_mutation_observer",
+        "wrapped_fetch", "wrapped_xhr", "ghost_clicks", "instant_clicks",
+        "clicks_no_pre_movement", "extension_click", "extension_click_ratio",
+        "honeypot"};
+    return knownFlags.contains(flag);
+}
+
+bool IsWeakBotFlag(const std::string& flag)
+{
+    static const std::set<std::string> weak{
+        "mouse_low_count", "webgl_unavailable", "webgl_low_extensions",
+        "audio_unavailable", "audio_timeout", "messagechannel_failure",
+        "iframe_other_mismatch",
+    };
+    return weak.contains(flag);
+}
+
+int BotDetectionScore(const std::vector<std::string>& flags)
+{
+    int strong = 0;
+    int weak = 0;
+    for (const std::string& flag : flags)
+    {
+        if (IsWeakBotFlag(flag))
+            weak += BotFlagWeight(flag);
+        else
+            strong += BotFlagWeight(flag);
+    }
+    return std::min(100, strong + (strong > 0 ? weak : 0));
+}
+
+bool ValidBotSessionId(const Json& value)
+{
+    if (!value.is_string())
+        return false;
+    const std::string text = value.get<std::string>();
+    if (text.size() < 8 || text.size() > 64)
+        return false;
+    return std::all_of(text.begin(), text.end(), [](unsigned char ch)
+    {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+               (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+    });
+}
+
+bool ValidBotPagePath(const Json& value)
+{
+    return ValidText(value, 512, false, true) &&
+           value.get<std::string>().rfind("/", 0) == 0;
+}
+
+std::string WebHostname(const httplib::Request& request)
+{
+    return Captcha::Hostname(request.get_header_value("Origin"),
+                             request.get_header_value("Referer"),
+                             request.get_header_value("Host"));
+}
+
+std::string LowerHeaderName(std::string value)
+{
+    for (char& ch : value)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return value;
+}
+
+std::map<std::string, std::string> RequestHeaderMap(const httplib::Request& request)
+{
+    std::map<std::string, std::string> headers;
+    for (const auto& item : request.headers)
+    {
+        const std::string key = LowerHeaderName(item.first);
+        if (headers.find(key) == headers.end())
+            headers[key] = item.second;
+    }
+    return headers;
+}
+
+bool CaptchaPeerTrusted()
+{
+    const char* raw = std::getenv("KLYRO_CAPTCHA_UNTRUSTED_PEER");
+    if (raw == nullptr)
+        return true;
+    std::string value = LowerHeaderName(raw);
+    return !(value == "1" || value == "true" || value == "yes" || value == "on");
+}
+
+Captcha::RequestInfo BuildCaptchaRequest(const httplib::Request& request)
+{
+    Captcha::RequestInfo info;
+    info.ip = ClientAddress(request);
+    info.userAgent = request.get_header_value("User-Agent");
+    info.hostname = WebHostname(request);
+    info.headers = RequestHeaderMap(request);
+    info.peerTrusted = CaptchaPeerTrusted();
+    return info;
+}
+
+std::string RequestCaptchaToken(const httplib::Request& request, const Json& body)
+{
+    const std::string header = request.get_header_value("X-Klyro-Captcha-Token");
+    if (!header.empty())
+        return header;
+    if (body.is_object())
+    {
+        if (body.contains("captchaToken") && body["captchaToken"].is_string())
+            return body["captchaToken"].get<std::string>();
+        if (body.contains("klyro_captcha_token") && body["klyro_captcha_token"].is_string())
+            return body["klyro_captcha_token"].get<std::string>();
+    }
+    return "";
+}
+
+void RespondApi(httplib::Response& response, const Captcha::ApiResult& result)
+{
+    Respond(response, result.status, result.body);
+}
+
+Json SessionPayload(const Json& user, const std::string& token)
+{
+    return {{"id", user["id"]}, {"username", user["username"]},
+            {"displayName", user["display_name"]}, {"bio", user["bio"]},
+            {"avatarColor", user["avatar_color"]}, {"status", "online"},
+            {"balance", user["balance"]}, {"role", user["role"]},
+            {"createdAt", user["created_at"]}, {"token", token}};
+}
+
+std::string CreateSession(Database& db, std::int64_t userId)
+{
+    const std::string token = RandomHex();
+    const std::string now = Now();
+    db.Execute("DELETE FROM sessions WHERE expires_at <= ?", now);
+    db.Execute("INSERT INTO sessions(token_hash, user_id, expires_at, created_at) VALUES(?, ?, ?, ?)",
+               Sha256(token), userId, AfterSeconds(30LL * 86400), now);
+    db.Execute("UPDATE users SET status = 'online' WHERE id = ?", userId);
+    return token;
+}
+
+void HandleSignup(Database& db, const httplib::Request& request, httplib::Response& response,
+                  Captcha::Runtime* captchaRuntime, bool returnSession)
+{
+    if (!RateLimit(db, "signup:" + ClientAddress(request), 5, 3600))
+    {
+        Error(response, 429, "Too many signup attempts");
+        return;
+    }
+    const Json body = ReadBody(request);
+    if (!body.is_object() || !body.contains("username") || !body.contains("password"))
+    {
+        Error(response, 400, "username and password are required");
+        return;
+    }
+    if (!ValidUsername(body["username"]))
+    {
+        Error(response, 400, "Invalid username");
+        return;
+    }
+    if (!body["password"].is_string() || body["password"].get<std::string>().size() < 8 ||
+        body["password"].get<std::string>().size() > 128)
+    {
+        Error(response, 400, "Password must be 8-128 characters");
+        return;
+    }
+    const Json displayName = body.value("displayName", body["username"]);
+    if (!ValidDisplayName(displayName))
+    {
+        Error(response, 400, "Invalid display name");
+        return;
+    }
+    if (captchaRuntime)
+    {
+        const Captcha::WebAuthCheck check = Captcha::CheckWebAuth(
+            db, *captchaRuntime, "signup", RequestCaptchaToken(request, body),
+            WebHostname(request), ClientAddress(request));
+        if (!check.ok)
+        {
+            Respond(response, check.failure.status, check.failure.body);
+            return;
+        }
+    }
+    const std::string salt = RandomHex(16);
+    try
+    {
+        db.Execute("INSERT INTO users(username, display_name, password_salt, password_hash, bio, created_at) "
+                   "VALUES(?, ?, ?, ?, '', ?)",
+                   body["username"].get<std::string>(), displayName.get<std::string>(),
+                   salt, PasswordHash(body["password"].get<std::string>(), salt), Now());
+    }
+    catch (const std::exception& exception)
+    {
+        if (std::string(exception.what()).find("UNIQUE") != std::string::npos)
+        {
+            Error(response, 409, "Username already exists");
+            return;
+        }
+        throw;
+    }
+    const Json row = db.One(
+        "SELECT id, username, display_name, bio, avatar_color, status, balance, role, created_at "
+        "FROM users WHERE username = ?",
+        body["username"].get<std::string>());
+    if (returnSession)
+    {
+        const std::string token = CreateSession(db, row["id"].get<std::int64_t>());
+        Audit(db, row["id"].get<std::int64_t>(), "signup", "user", row["id"].get<std::int64_t>());
+        Success(response, SessionPayload(row, token), 201);
+        return;
+    }
+    Success(response, PublicUser(row), 201);
+}
+
+void HandleLogin(Database& db, const httplib::Request& request, httplib::Response& response,
+                 Captcha::Runtime* captchaRuntime)
+{
+    if (!RateLimit(db, "login:" + ClientAddress(request), 10, 60))
+    {
+        Error(response, 429, "Too many login attempts");
+        return;
+    }
+    const Json body = ReadBody(request);
+    if (!body.is_object() || !body.contains("username") || !body.contains("password") ||
+        !body["username"].is_string() || !body["password"].is_string())
+    {
+        Error(response, 400, "username and password are required");
+        return;
+    }
+    if (captchaRuntime)
+    {
+        const Captcha::WebAuthCheck check = Captcha::CheckWebAuth(
+            db, *captchaRuntime, "login", RequestCaptchaToken(request, body),
+            WebHostname(request), ClientAddress(request));
+        if (!check.ok)
+        {
+            Respond(response, check.failure.status, check.failure.body);
+            return;
+        }
+    }
+    const Json user = db.One(
+        "SELECT id, username, display_name, bio, avatar_color, status, balance, role, "
+        "created_at, password_salt, password_hash FROM users WHERE username = ?",
+        body["username"].get<std::string>());
+    if (user.is_null() ||
+        !VerifyPassword(body["password"].get<std::string>(),
+                        user.value("password_salt", ""), user.value("password_hash", "")))
+    {
+        Error(response, 401, "Invalid credentials");
+        return;
+    }
+    const Json ban = db.One(
+        "SELECT reason, expires_at FROM moderation_actions WHERE target_user_id = ? "
+        "AND action = 'ban' AND revoked_at IS NULL "
+        "AND (expires_at IS NULL OR expires_at > ?) ORDER BY id DESC LIMIT 1",
+        user["id"].get<std::int64_t>(), Now());
+    if (!ban.is_null())
+    {
+        Respond(response, 403, {{"error", "Account is banned"},
+                                {"reason", ban.value("reason", "")},
+                                {"expiresAt", ban["expires_at"]}});
+        return;
+    }
+    const std::string token = CreateSession(db, user["id"].get<std::int64_t>());
+    Audit(db, user["id"].get<std::int64_t>(), "login", "user",
+          user["id"].get<std::int64_t>());
+    Success(response, SessionPayload(user, token));
+}
+
 void SendHtmlPage(const std::string& page, httplib::Response& response)
 {
     response.set_header("Cache-Control", "no-cache");
@@ -426,10 +789,63 @@ void SendHtmlPage(const std::string& page, httplib::Response& response)
     response.set_content(page, "text/html; charset=utf-8");
 }
 
+std::string TrimTrailingSlash(std::string value)
+{
+    while (!value.empty() && value.back() == '/')
+        value.pop_back();
+    return value;
+}
+
+std::string XmlEscape(const std::string& value)
+{
+    std::string out;
+    out.reserve(value.size());
+    for (char ch : value)
+    {
+        switch (ch)
+        {
+        case '&': out += "&amp;"; break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        case '"': out += "&quot;"; break;
+        case '\'': out += "&apos;"; break;
+        default: out.push_back(ch); break;
+        }
+    }
+    return out;
+}
+
+std::string TrimLowerText(const std::string& value)
+{
+    size_t start = 0;
+    size_t end = value.size();
+    while (start < end && std::isspace(static_cast<unsigned char>(value[start])))
+        ++start;
+    while (end > start && std::isspace(static_cast<unsigned char>(value[end - 1])))
+        --end;
+    std::string out = value.substr(start, end - start);
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return out;
+}
+
+std::string EdgeIpHash(const std::string& secret, const std::string& ip)
+{
+    return secret.empty() ? Sha256("klyro-edge-ip:" + ip)
+                          : HmacSha256(secret, "edge-ip:" + ip);
+}
+
 void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                    const std::string& landingPage,
                    const std::string& comparisonPage,
+                   const std::string& authPage, const std::string& authJs,
+                   const std::string& adminPage, const std::string& adminCss,
+                   const std::string& adminJs,
+                   const std::string& botDetectionScript,
+                   const std::string& captchaScript,
                    const std::string& publicBaseUrl, const std::string& deviceSecret,
+                   const std::string& telemetrySecret, const Decoys::Runtime& decoyRuntime,
+                   Captcha::Runtime& captchaRuntime,
                    const httplib::Request& request, httplib::Response& response)
 {
     const std::string& path = request.path;
@@ -456,11 +872,100 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         SendHtmlPage(comparisonPage, response);
         return;
     }
+    if (method == "GET" && path == "/bot-detection.js")
+    {
+        response.set_header("Cache-Control", "no-cache");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_content(botDetectionScript, "text/javascript; charset=utf-8");
+        return;
+    }
+    if (method == "GET" && (path == "/klyro-captcha.js" || path == "/turnstile/v0/api.js" ||
+                            path == "/1/api.js" || path == "/recaptcha/api.js"))
+    {
+        response.set_header("Cache-Control", "no-cache");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_content(captchaScript, "text/javascript; charset=utf-8");
+        return;
+    }
+    if (method == "GET" && path == "/auth.js")
+    {
+        response.set_header("Cache-Control", "no-cache");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_content(authJs, "text/javascript; charset=utf-8");
+        return;
+    }
+    if (method == "GET" && (path == "/login" || path == "/signup"))
+    {
+        SendHtmlPage(authPage, response);
+        return;
+    }
+    if (method == "GET" && (path == "/admin" || path == "/admin/" ||
+                            path.rfind("/admin/", 0) == 0))
+    {
+        if (path == "/admin/assets/admin.css")
+        {
+            response.set_header("Cache-Control", "no-cache");
+            response.set_header("X-Content-Type-Options", "nosniff");
+            response.set_content(adminCss, "text/css; charset=utf-8");
+            return;
+        }
+        if (path == "/admin/assets/admin.js")
+        {
+            response.set_header("Cache-Control", "no-cache");
+            response.set_header("X-Content-Type-Options", "nosniff");
+            response.set_content(adminJs, "text/javascript; charset=utf-8");
+            return;
+        }
+        SendHtmlPage(adminPage, response);
+        return;
+    }
+    if (method == "GET" && path == "/robots.txt")
+    {
+        const std::string base = TrimTrailingSlash(publicBaseUrl);
+        std::string body = "User-agent: *\nAllow: /\nDisallow: /api/\n";
+        if (!base.empty())
+            body += "\nSitemap: " + base + "/sitemap.xml\n";
+        response.set_header("Cache-Control", "no-cache");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_content(body, "text/plain; charset=utf-8");
+        return;
+    }
+    if (method == "GET" && path == "/sitemap.xml")
+    {
+        const std::string base = XmlEscape(TrimTrailingSlash(publicBaseUrl));
+        std::string body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+        body += "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n";
+        body += "  <url><loc>" + base + "/</loc></url>\n";
+        body += "  <url><loc>" + base + "/compare</loc></url>\n";
+        body += "</urlset>\n";
+        response.set_header("Cache-Control", "no-cache");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_content(body, "application/xml; charset=utf-8");
+        return;
+    }
     if (method == "GET" && path == "/api/v1")
     {
         Success(response, {
             {"auth", Json::array({"/api/v1/auth/signup", "/api/v1/auth/login",
                                   "/api/v1/auth/logout"})},
+            {"webAuth", {{"signup", "/api/v1/auth/web/signup"},
+                         {"login", "/api/v1/auth/web/login"}}},
+            {"captcha", {{"config", "/api/v1/captcha/config"},
+                         {"challenge", "/api/v1/captcha/challenge"},
+                         {"verify", "/api/v1/captcha/verify"},
+                         {"score", "/api/v1/captcha/score"},
+                         {"tokenVerify", "/api/v1/captcha/token/verify"},
+                         {"siteverify", "/api/v1/captcha/siteverify"}}},
+            {"captchaCompat", {{"challenge", "/api/pow/challenge"},
+                               {"verify", "/api/verify"},
+                               {"score", "/api/score"},
+                               {"tokenVerify", "/api/token/verify"},
+                               {"siteverify", "/siteverify"},
+                               {"turnstileSiteverify", "/turnstile/v0/siteverify"},
+                               {"recaptchaSiteverify", "/recaptcha/api/siteverify"}}},
+            {"captchaAdmin", {{"settings", "/api/v1/admin/captcha"},
+                              {"verdicts", "/api/v1/admin/captcha/verdicts"},
+                              {"rotateSecret", "/api/v1/admin/captcha/rotate-secret"}}},
             {"users", "/api/v1/users"},
             {"games", "/api/v1/games"},
             {"gameRooms", {{"join", "/api/v1/games/:id/join"},
@@ -476,11 +981,105 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
             {"gamePasses", {{"list", "/api/v1/games/:id/passes"},
                             {"create", "/api/v1/games/:id/passes"},
                             {"purchase", "/api/v1/game-passes/:id/purchase"}}},
+            {"crashReports", {{"report", "/api/v1/crash-reports"},
+                              {"list", "/api/v1/admin/crash-reports"}}},
+            {"botDetection", {{"heartbeat", "/api/v1/bot/heartbeat"},
+                               {"detect", "/api/v1/bot/detect"},
+                               {"detections", "/api/v1/admin/bot/detections"},
+                               {"heartbeats", "/api/v1/admin/bot/heartbeats"},
+                               {"summary", "/api/v1/admin/bot/summary"}}},
+            {"aiDetections", {{"summary", "/api/v1/admin/ai/summary"},
+                              {"scrapers", "/api/v1/admin/ai/scrapers"},
+                              {"referrals", "/api/v1/admin/ai/referrals"},
+                              {"traffic", "/api/v1/admin/ai/traffic"},
+                              {"detections", "/api/v1/admin/ai/detections"}}},
+            {"edgeSensor", {{"clearance", "/api/v1/edge/clearance"},
+                             {"config", "/api/v1/admin/edge/config"},
+                             {"requests", "/api/v1/admin/edge/requests"},
+                             {"summary", "/api/v1/admin/edge/summary"}}},
+            {"verifiedAgents", {{"overview", "/api/v1/admin/verified-agents/overview"},
+                                 {"agents", "/api/v1/admin/verified-agents/agents"},
+                                 {"handshakes", "/api/v1/admin/verified-agents/handshakes"},
+                                 {"detections", "/api/v1/admin/verified-agents/detections"},
+                                 {"keys", "/api/v1/admin/verified-agents/keys"}}},
+            {"enforcement", {{"overview", "/api/v1/admin/enforcement"},
+                             {"mode", "/api/v1/admin/enforcement/mode"},
+                             {"policy", "/api/v1/admin/enforcement/policy"},
+                             {"setup", "/api/v1/admin/enforcement/setup"},
+                             {"history", "/api/v1/admin/enforcement/history"}}},
+            {"responseActions", {{"list", "/api/v1/admin/response-actions"},
+                                  {"runs", "/api/v1/admin/response-actions/runs"}}},
+            {"wafIntegrations", "/api/v1/admin/waf-integrations"},
+            {"actors", "/api/v1/admin/actors"},
+            {"decoys", {{"list", "/api/v1/admin/decoys"},
+                        {"create", "/api/v1/admin/decoys"},
+                        {"detections", "/api/v1/admin/decoy-detections"},
+                        {"detectionContext", "/api/v1/admin/decoy-detections/:id/context"},
+                        {"metrics", "/api/v1/admin/endpoint-metrics"}}},
+            {"decoyDomains", {{"list", "/api/v1/admin/decoy-domains"},
+                              {"create", "/api/v1/admin/decoy-domains"},
+                              {"verify", "/api/v1/admin/decoy-domains/:id/verify"}}},
+            {"decoyDelivery", "/api/v1/decoy-deliveries"},
+            {"detections", "/api/v1/detections"},
+            {"detect", "/api/v1/detect"},
+            {"domains", "/api/v1/domains"},
+            {"validateKey", "/api/v1/auth/validate-key"},
+            {"automation", {{"connection", "/api/automation/v1/connection"},
+                            {"detections", "/api/automation/v1/detections"}}},
+            {"admin", "/admin"},
+            {"properties", "/api/v1/admin/properties"},
+            {"apiKeys", "/api/v1/admin/api-keys"},
             {"moderation", "/api/v1/reports"},
             {"antiCheat", "/api/v1/anticheat/events"},
             {"antiCheatDevice", "/api/v1/anticheat/device-id"},
             {"antiCheatDevices", "/api/v1/admin/anticheat/devices"},
             {"sanctions", "/api/v1/moderation/me"}});
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/captcha/config")
+    {
+        Success(response, Captcha::PublicConfig(db));
+        return;
+    }
+    if (method == "GET" && (path == "/api/v1/captcha/challenge" || path == "/api/pow/challenge"))
+    {
+        const std::string siteKey = request.has_param("siteKey")
+            ? request.get_param_value("siteKey") : std::string();
+        const std::string versions = request.has_param("protocolVersions")
+            ? request.get_param_value("protocolVersions") : std::string();
+        response.set_header("Cache-Control", "no-store");
+        RespondApi(response, Captcha::Challenge(db, captchaRuntime, ClientAddress(request),
+                                                siteKey, versions));
+        return;
+    }
+    if (method == "POST" && (path == "/api/v1/captcha/verify" ||
+                             path == "/api/v1/captcha/score" ||
+                             path == "/api/verify" || path == "/api/score"))
+    {
+        const Json body = ReadBody(request);
+        if (!body.is_object())
+        {
+            Error(response, 400, "Invalid request body");
+            return;
+        }
+        const bool scoreOnly = path == "/api/v1/captcha/score" || path == "/api/score";
+        RespondApi(response, Captcha::Verify(db, captchaRuntime, body,
+                                             BuildCaptchaRequest(request), scoreOnly));
+        return;
+    }
+    if (method == "POST" && (path == "/api/v1/captcha/token/verify" || path == "/api/token/verify"))
+    {
+        RespondApi(response, Captcha::TokenVerify(db, captchaRuntime, ReadBody(request)));
+        return;
+    }
+    if (method == "POST" && (path == "/api/v1/captcha/siteverify" ||
+                             path == "/turnstile/v0/siteverify" ||
+                             path == "/recaptcha/api/siteverify" || path == "/siteverify"))
+    {
+        RespondApi(response, Captcha::SiteVerify(
+            db, captchaRuntime, request.get_header_value("Content-Type"), request.body,
+            path == "/recaptcha/api/siteverify"));
         return;
     }
 
@@ -516,108 +1115,23 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
 
     if (method == "POST" && path == "/api/v1/auth/signup")
     {
-        if (!RateLimit(db, "signup:" + ClientAddress(request), 5, 3600))
-        {
-            Error(response, 429, "Too many signup attempts");
-            return;
-        }
-        const Json body = ReadBody(request);
-        if (!body.is_object() || !body.contains("username") || !body.contains("password"))
-        {
-            Error(response, 400, "username and password are required");
-            return;
-        }
-        if (!ValidUsername(body["username"]))
-        {
-            Error(response, 400, "Invalid username");
-            return;
-        }
-        if (!body["password"].is_string() || body["password"].get<std::string>().size() < 8 ||
-            body["password"].get<std::string>().size() > 128)
-        {
-            Error(response, 400, "Password must be 8-128 characters");
-            return;
-        }
-        const Json displayName = body.value("displayName", body["username"]);
-        if (!ValidDisplayName(displayName))
-        {
-            Error(response, 400, "Invalid display name");
-            return;
-        }
-        const std::string salt = RandomHex(16);
-        try
-        {
-            db.Execute("INSERT INTO users(username, display_name, password_salt, password_hash, bio, created_at) "
-                       "VALUES(?, ?, ?, ?, '', ?)",
-                       body["username"].get<std::string>(), displayName.get<std::string>(),
-                       salt, PasswordHash(body["password"].get<std::string>(), salt), Now());
-        }
-        catch (const std::exception& exception)
-        {
-            if (std::string(exception.what()).find("UNIQUE") != std::string::npos)
-            {
-                Error(response, 409, "Username already exists");
-                return;
-            }
-            throw;
-        }
-        const Json row = db.One("SELECT id, username, display_name, bio, created_at "
-                                "FROM users WHERE username = ?",
-                                body["username"].get<std::string>());
-        Success(response, PublicUser(row), 201);
+        HandleSignup(db, request, response, nullptr, false);
+        return;
+    }
+    if (method == "POST" && path == "/api/v1/auth/web/signup")
+    {
+        HandleSignup(db, request, response, &captchaRuntime, true);
         return;
     }
 
     if (method == "POST" && path == "/api/v1/auth/login")
     {
-        if (!RateLimit(db, "login:" + ClientAddress(request), 10, 60))
-        {
-            Error(response, 429, "Too many login attempts");
-            return;
-        }
-        const Json body = ReadBody(request);
-        if (!body.is_object() || !body.contains("username") || !body.contains("password") ||
-            !body["username"].is_string() || !body["password"].is_string())
-        {
-            Error(response, 400, "username and password are required");
-            return;
-        }
-        const Json user = db.One(
-            "SELECT id, username, display_name, bio, avatar_color, status, balance, role, "
-            "created_at, password_salt, password_hash FROM users WHERE username = ?",
-            body["username"].get<std::string>());
-        if (user.is_null() ||
-            !VerifyPassword(body["password"].get<std::string>(),
-                            user.value("password_salt", ""), user.value("password_hash", "")))
-        {
-            Error(response, 401, "Invalid credentials");
-            return;
-        }
-        const Json ban = db.One(
-            "SELECT reason, expires_at FROM moderation_actions WHERE target_user_id = ? "
-            "AND action = 'ban' AND revoked_at IS NULL "
-            "AND (expires_at IS NULL OR expires_at > ?) ORDER BY id DESC LIMIT 1",
-            user["id"].get<std::int64_t>(), Now());
-        if (!ban.is_null())
-        {
-            Respond(response, 403, {{"error", "Account is banned"},
-                                    {"reason", ban.value("reason", "")},
-                                    {"expiresAt", ban["expires_at"]}});
-            return;
-        }
-        const std::string token = RandomHex();
-        const std::string now = Now();
-        db.Execute("DELETE FROM sessions WHERE expires_at <= ?", now);
-        db.Execute("INSERT INTO sessions(token_hash, user_id, expires_at, created_at) VALUES(?, ?, ?, ?)",
-                   Sha256(token), user["id"].get<std::int64_t>(), AfterSeconds(30LL * 86400), now);
-        db.Execute("UPDATE users SET status = 'online' WHERE id = ?", user["id"].get<std::int64_t>());
-        Audit(db, user["id"].get<std::int64_t>(), "login", "user",
-              user["id"].get<std::int64_t>());
-        Success(response, {{"id", user["id"]}, {"username", user["username"]},
-                           {"displayName", user["display_name"]}, {"bio", user["bio"]},
-                           {"avatarColor", user["avatar_color"]}, {"status", "online"},
-                           {"balance", user["balance"]}, {"role", user["role"]},
-                           {"createdAt", user["created_at"]}, {"token", token}});
+        HandleLogin(db, request, response, nullptr);
+        return;
+    }
+    if (method == "POST" && path == "/api/v1/auth/web/login")
+    {
+        HandleLogin(db, request, response, &captchaRuntime);
         return;
     }
 
@@ -2130,6 +2644,1304 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         return;
     }
 
+    if (method == "POST" && path == "/api/v1/bot/heartbeat")
+    {
+        if (!RateLimit(db, "bot-heartbeat:" + ClientAddress(request), 60, 3600))
+        {
+            Error(response, 429, "Too many bot heartbeats");
+            return;
+        }
+        const Json body = ReadBody(request);
+        if (!body.is_object() || !ValidBotSessionId(body.value("sessionId", Json())))
+        {
+            Error(response, 400, "Invalid bot heartbeat");
+            return;
+        }
+        const Json pageValue = body.value("page", Json("/"));
+        const Json referrerValue = body.value("referrerOrigin", Json(""));
+        const Json landingValue = body.value("landingPath", Json(""));
+        if (!ValidBotPagePath(pageValue) || !ValidText(referrerValue, 256, true, true) ||
+            !ValidText(landingValue, 512, true, true))
+        {
+            Error(response, 400, "Invalid bot heartbeat");
+            return;
+        }
+        const std::string referrerOrigin = referrerValue.get<std::string>();
+        if (!referrerOrigin.empty() && referrerOrigin.rfind("https://", 0) != 0 &&
+            referrerOrigin.rfind("http://", 0) != 0)
+        {
+            Error(response, 400, "Invalid bot heartbeat");
+            return;
+        }
+        const std::string landingPath = landingValue.get<std::string>();
+        const std::string pagePath = pageValue.get<std::string>();
+        const AiDetections::ReferralInfo referral =
+            AiDetections::ClassifyReferral(referrerOrigin, landingPath);
+        const std::string landingPage =
+            AiDetections::LandingPageFromPath(landingPath, pagePath);
+        const std::string now = Now();
+        std::string likelyPlatform;
+        const bool hasCampaignTags = landingPath.find('?') != std::string::npos;
+        if (!referral.matched() && referrerOrigin.empty() && !hasCampaignTags)
+            likelyPlatform = AiDetections::LikelyPlatformForFetch(
+                db, landingPage, body["sessionId"].get<std::string>(), now);
+        db.Execute("INSERT OR IGNORE INTO bot_heartbeats(session_id, page_path, "
+                   "referrer_origin, landing_path, ai_platform, ai_category, "
+                   "referral_signal, landing_page, likely_platform, created_at) "
+                   "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   body["sessionId"].get<std::string>(), pagePath,
+                   referrerOrigin, landingPath, referral.platform, referral.category,
+                   referral.signal, landingPage, likelyPlatform, now);
+        Success(response, {{"received", true},
+                           {"aiPlatform", referral.platform},
+                           {"aiCategory", referral.category},
+                           {"referralSignal", referral.signal},
+                           {"landingPage", landingPage},
+                           {"likelyPlatform", likelyPlatform}});
+        return;
+    }
+
+    if (method == "POST" && path == "/api/v1/bot/detect")
+    {
+        if (!RateLimit(db, "bot-detect:" + ClientAddress(request), 120, 3600))
+        {
+            Error(response, 429, "Too many bot detections");
+            return;
+        }
+        const Json body = ReadBody(request);
+        if (!body.is_object() || !ValidBotSessionId(body.value("sessionId", Json())) ||
+            !body.contains("phase") || !body["phase"].is_string() ||
+            (body["phase"].get<std::string>() != "initial" &&
+             body["phase"].get<std::string>() != "behavioral") ||
+            !body.contains("flags") || !body["flags"].is_array() ||
+            body["flags"].size() > 64)
+        {
+            Error(response, 400, "Invalid bot detection");
+            return;
+        }
+        const Json pageValue = body.value("page", Json("/"));
+        const Json signalsValue = body.value("signals", Json::object());
+        if (!ValidBotPagePath(pageValue) || !signalsValue.is_object() ||
+            signalsValue.dump().size() > 8192)
+        {
+            Error(response, 400, "Invalid bot detection");
+            return;
+        }
+        std::vector<std::string> flags;
+        for (const Json& flag : body["flags"])
+        {
+            if (!flag.is_string() || !IsKnownBotFlag(flag.get<std::string>()))
+            {
+                Error(response, 400, "Invalid bot detection");
+                return;
+            }
+            flags.push_back(flag.get<std::string>());
+        }
+        const Json referrerCandidate = body.contains("referrerOrigin")
+            ? body["referrerOrigin"]
+            : (signalsValue.contains("referrerOrigin") ? signalsValue["referrerOrigin"] : Json(""));
+        const Json landingCandidate = body.contains("landingPath")
+            ? body["landingPath"]
+            : (signalsValue.contains("landingPath") ? signalsValue["landingPath"] : Json(""));
+        if (!ValidText(referrerCandidate, 256, true, true) ||
+            !ValidText(landingCandidate, 512, true, true))
+        {
+            Error(response, 400, "Invalid bot detection");
+            return;
+        }
+        const std::string referrerOrigin = referrerCandidate.get<std::string>();
+        const std::string landingPath = landingCandidate.get<std::string>();
+        if (!referrerOrigin.empty() && referrerOrigin.rfind("https://", 0) != 0 &&
+            referrerOrigin.rfind("http://", 0) != 0)
+        {
+            Error(response, 400, "Invalid bot detection");
+            return;
+        }
+        const int flagsScore = BotDetectionScore(flags);
+        const int formScore = AiDetections::FormAnalysisScore(signalsValue);
+        const int score = std::min(100, flagsScore + formScore);
+        const AiDetections::AutomationResult automation =
+            AiDetections::ClassifyClientAutomation(flags, signalsValue, flagsScore, formScore);
+        const std::string agent = AiDetections::DetectAgent(signalsValue);
+        const std::string userAgent = signalsValue.contains("userAgent") &&
+                signalsValue["userAgent"].is_string()
+            ? signalsValue["userAgent"].get<std::string>() : std::string();
+        const AiDetections::ScraperClassification scraper =
+            AiDetections::ClassifyScraper(userAgent, !referrerOrigin.empty());
+        const AiDetections::ReferralInfo referral =
+            AiDetections::ClassifyReferral(referrerOrigin, landingPath);
+        const std::string threatLevel = AiDetections::ThreatLevel(score);
+        const std::string now = Now();
+        db.Execute("INSERT INTO bot_detections(session_id, page_path, phase, score, flags, "
+                   "signals, created_at, updated_at, source, agent, automation, "
+                   "automation_reason, flags_score, form_score, ai_scraper_name, "
+                   "ai_scraper_operator, ai_scraper_category, ai_scraper_score, "
+                   "ai_scraper_confidence, is_llm_referral, llm_platform, llm_category, "
+                   "llm_referral_signal, referrer_origin, landing_path, threat_level) "
+                   "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'bot_scanner', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                   "ON CONFLICT(session_id, page_path) DO UPDATE SET phase = excluded.phase, "
+                   "score = excluded.score, flags = excluded.flags, signals = excluded.signals, "
+                   "agent = excluded.agent, automation = excluded.automation, "
+                   "automation_reason = excluded.automation_reason, "
+                   "flags_score = excluded.flags_score, form_score = excluded.form_score, "
+                   "ai_scraper_name = excluded.ai_scraper_name, "
+                   "ai_scraper_operator = excluded.ai_scraper_operator, "
+                   "ai_scraper_category = excluded.ai_scraper_category, "
+                   "ai_scraper_score = excluded.ai_scraper_score, "
+                   "ai_scraper_confidence = excluded.ai_scraper_confidence, "
+                   "is_llm_referral = excluded.is_llm_referral, "
+                   "llm_platform = excluded.llm_platform, "
+                   "llm_category = excluded.llm_category, "
+                   "llm_referral_signal = excluded.llm_referral_signal, "
+                   "referrer_origin = excluded.referrer_origin, "
+                   "landing_path = excluded.landing_path, "
+                   "threat_level = excluded.threat_level, "
+                   "updated_at = excluded.updated_at",
+                   body["sessionId"].get<std::string>(), pageValue.get<std::string>(),
+                   body["phase"].get<std::string>(), score, Json(flags).dump(),
+                   signalsValue.dump(), now, now, agent, automation.value,
+                   automation.reason, flagsScore, formScore, scraper.name,
+                   scraper.operatorName, scraper.category, scraper.score,
+                   scraper.confidence, referral.matched() ? 1 : 0, referral.platform,
+                   referral.category, referral.signal, referrerOrigin, landingPath,
+                   threatLevel);
+        Success(response, {{"received", true}, {"score", score},
+                           {"flags_score", flagsScore},
+                           {"form_analysis_score", formScore},
+                           {"threat_level", threatLevel},
+                           {"automation", automation.value},
+                           {"agent", agent},
+                           {"ai_scraper_score", scraper.score},
+                           {"ai_scraper_name", scraper.name},
+                           {"ai_platform", referral.platform}});
+        return;
+    }
+
+    if (method == "POST" && path == "/api/v1/edge/clearance")
+    {
+        if (!RateLimit(db, "edge-clearance:" + ClientAddress(request), 60, 3600))
+        {
+            Error(response, 429, "Too many clearance requests");
+            return;
+        }
+        const Json body = ReadBody(request);
+        if (!body.is_object() || !ValidBotSessionId(body.value("sessionId", Json())) ||
+            !body.contains("flags") || !body["flags"].is_array() || body["flags"].size() > 64)
+        {
+            Error(response, 400, "Invalid clearance request");
+            return;
+        }
+        std::vector<std::string> flags;
+        for (const Json& flag : body["flags"])
+        {
+            if (!flag.is_string() || !IsKnownBotFlag(flag.get<std::string>()))
+            {
+                Error(response, 400, "Invalid clearance request");
+                return;
+            }
+            flags.push_back(flag.get<std::string>());
+        }
+        const std::string userAgent = request.get_header_value("User-Agent");
+        const std::string fetchSite = TrimLowerText(request.get_header_value("Sec-Fetch-Site"));
+        const std::string fetchMode = TrimLowerText(request.get_header_value("Sec-Fetch-Mode"));
+        if (BotDetectionScore(flags) >= 20 || !EdgeSensor::BrowserLikeUserAgent(userAgent) ||
+            fetchSite != "same-origin" ||
+            (fetchMode != "cors" && fetchMode != "same-origin"))
+        {
+            Error(response, 403, "Browser verification failed");
+            return;
+        }
+        const std::string token = RandomHex(32);
+        const std::string now = Now();
+        const std::string expiresAt = AfterSeconds(86400);
+        db.Execute("DELETE FROM edge_clearances WHERE expires_at <= ?", now);
+        db.Execute("INSERT INTO edge_clearances(token_hash, session_id, user_agent_hash, "
+                   "expires_at, created_at) VALUES(?, ?, ?, ?, ?)",
+                   Sha256(token), body["sessionId"].get<std::string>(),
+                   Sha256(userAgent), expiresAt, now);
+        std::string cookie = std::string(EdgeSensor::ClearanceCookieName) + "=" + token +
+                             "; Path=/; Max-Age=86400; HttpOnly; SameSite=Lax";
+        std::string proto = request.get_header_value("X-Forwarded-Proto");
+        std::transform(proto.begin(), proto.end(), proto.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (publicBaseUrl.rfind("https://", 0) == 0 || proto.rfind("https", 0) == 0)
+            cookie += "; Secure";
+        response.set_header("Set-Cookie", cookie);
+        Success(response, {{"cleared", true}, {"expiresAt", expiresAt}});
+        return;
+    }
+
+    if (method == "POST" && path == "/api/v1/crash-reports")
+    {
+        if (!RateLimit(db, "crash:" + ClientAddress(request), 10, 3600))
+        {
+            Error(response, 429, "Too many crash reports");
+            return;
+        }
+        const Json body = ReadBody(request);
+        if (!body.is_object() || !body.contains("log") ||
+            !ValidText(body["log"], 32768, false))
+        {
+            Error(response, 400, "Invalid crash report");
+            return;
+        }
+        const Json versionValue = body.value("clientVersion", Json(""));
+        const Json sourceValue = body.value("source", Json(""));
+        if (!ValidText(versionValue, 64) || !ValidText(sourceValue, 32))
+        {
+            Error(response, 400, "Invalid crash report");
+            return;
+        }
+        const std::string clientVersion = versionValue.get<std::string>();
+        const std::string source =
+            sourceValue.get<std::string>() == "crash" ? "crash" : "error";
+        const std::string log = body["log"].get<std::string>();
+        const auto auth = Authenticate(db, request);
+        if (auth)
+            db.Execute("INSERT INTO crash_reports(user_id, client_version, source, log_text, "
+                       "created_at) VALUES(?, ?, ?, ?, ?)",
+                       auth->id, clientVersion, source, log, Now());
+        else
+            db.Execute("INSERT INTO crash_reports(user_id, client_version, source, log_text, "
+                       "created_at) VALUES(NULL, ?, ?, ?, ?)",
+                       clientVersion, source, log, Now());
+        Success(response, {{"id", db.LastInsertId()}, {"received", true}}, 201);
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/crash-reports")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const int limit = request.has_param("limit")
+            ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 100) : 50;
+        Json reports = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT c.id, c.user_id, c.client_version, c.source, c.log_text, c.created_at, "
+                 "u.username, u.display_name FROM crash_reports c "
+                 "LEFT JOIN users u ON u.id = c.user_id ORDER BY c.id DESC LIMIT ?", limit))
+            reports.push_back({{"id", row["id"]},
+                               {"userId", row["user_id"]},
+                               {"username", row["username"]},
+                               {"displayName", row["display_name"]},
+                               {"clientVersion", row["client_version"]},
+                               {"source", row["source"]},
+                               {"log", row["log_text"]},
+                               {"createdAt", row["created_at"]}});
+        Success(response, {{"reports", reports}});
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/bot/detections")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const int limit = request.has_param("limit")
+            ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 100) : 50;
+        Json detections = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT id, session_id, page_path, phase, score, flags, signals, source, "
+                 "agent, automation, automation_reason, flags_score, form_score, "
+                 "ai_scraper_name, ai_scraper_operator, ai_scraper_category, "
+                 "ai_scraper_score, ai_scraper_confidence, is_llm_referral, llm_platform, "
+                 "llm_category, llm_referral_signal, referrer_origin, landing_path, "
+                 "threat_level, created_at, updated_at FROM bot_detections "
+                 "ORDER BY updated_at DESC, id DESC LIMIT ?", limit))
+        {
+            Json flags = Json::parse(row.value("flags", std::string("[]")), nullptr, false);
+            Json signals = Json::parse(row.value("signals", std::string("{}")), nullptr, false);
+            detections.push_back(AiDetections::ClientDetectionJson(
+                row, flags.is_array() ? flags : Json::array(),
+                signals.is_object() ? signals : Json::object()));
+        }
+        Success(response, {{"detections", detections}});
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/bot/heartbeats")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const int limit = request.has_param("limit")
+            ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 100) : 50;
+        Json heartbeats = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT id, session_id, page_path, referrer_origin, landing_path, "
+                 "ai_platform, ai_category, referral_signal, landing_page, likely_platform, "
+                 "created_at FROM bot_heartbeats ORDER BY id DESC LIMIT ?", limit))
+        {
+            const std::string platform = row.value("ai_platform", std::string());
+            std::string category = row.value("ai_category", std::string());
+            if (category.empty())
+                category = AiDetections::CategoryForPlatform(platform);
+            std::string landingPage = row.value("landing_page", std::string());
+            if (landingPage.empty())
+                landingPage = AiDetections::LandingPageFromPath(
+                    row.value("landing_path", std::string()),
+                    row.value("page_path", std::string()));
+            heartbeats.push_back({
+                {"id", row["id"]},
+                {"sessionId", row["session_id"]},
+                {"page", row["page_path"]},
+                {"referrerOrigin", row["referrer_origin"]},
+                {"landingPath", row["landing_path"]},
+                {"landingPage", landingPage},
+                {"aiPlatform", platform},
+                {"aiCategory", category},
+                {"referralSignal", row["referral_signal"]},
+                {"likelyPlatform", row["likely_platform"]},
+                {"createdAt", row["created_at"]},
+            });
+        }
+        Success(response, {{"heartbeats", heartbeats}});
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/bot/summary")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const Json last = db.One("SELECT MAX(created_at) AS last_seen FROM bot_heartbeats");
+        const std::string lastSeen = last.is_object() && last.contains("last_seen") &&
+                last["last_seen"].is_string()
+            ? last["last_seen"].get<std::string>() : std::string();
+        const auto countSince = [&](const std::string& sql, const std::string& since)
+        {
+            const Json row = db.One(sql, since);
+            return row.is_object() ? row.value("count", 0LL) : 0LL;
+        };
+        const std::string dayAgo = AfterSeconds(-86400);
+        const std::string weekAgo = AfterSeconds(-604800);
+        const long long heartbeats24h = countSince(
+            "SELECT COUNT(*) AS count FROM bot_heartbeats WHERE created_at >= ?", dayAgo);
+        const long long heartbeats7d = countSince(
+            "SELECT COUNT(*) AS count FROM bot_heartbeats WHERE created_at >= ?", weekAgo);
+        const long long detections24h = countSince(
+            "SELECT COUNT(*) AS count FROM bot_detections WHERE updated_at >= ?", dayAgo);
+        const long long detections7d = countSince(
+            "SELECT COUNT(*) AS count FROM bot_detections WHERE updated_at >= ?", weekAgo);
+        const Json totalRow = db.One("SELECT COUNT(*) AS count FROM bot_detections");
+        const long long detectionsTotal = totalRow.is_object()
+            ? totalRow.value("count", 0LL) : 0LL;
+        Json aiPlatforms = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT ai_platform AS platform, COUNT(*) AS sessions FROM bot_heartbeats "
+                 "WHERE ai_platform != '' GROUP BY ai_platform "
+                 "ORDER BY sessions DESC, ai_platform"))
+            aiPlatforms.push_back({{"platform", row["platform"]},
+                                   {"category", AiDetections::CategoryForPlatform(
+                                       row.value("platform", std::string()))},
+                                   {"sessions", row["sessions"]}});
+        Success(response, {{"lastHeartbeatAt", lastSeen},
+                           {"heartbeats24h", heartbeats24h},
+                           {"heartbeats7d", heartbeats7d},
+                           {"detections24h", detections24h},
+                           {"detections7d", detections7d},
+                           {"detectionsTotal", detectionsTotal},
+                           {"aiPlatforms", aiPlatforms}});
+        return;
+    }
+
+    if (path.rfind("/api/v1/admin/ai/", 0) == 0)
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        if (method != "GET")
+        {
+            Error(response, 405, "Method not allowed");
+            return;
+        }
+        const std::string period = request.has_param("period")
+            ? request.get_param_value("period") : std::string();
+        AiDetections::ApiResult result{404, {{"error", "Not found"}}};
+        if (path == "/api/v1/admin/ai/summary")
+            result = AiDetections::Summary(db, period);
+        else if (path == "/api/v1/admin/ai/scrapers")
+            result = AiDetections::Scrapers(db, period);
+        else if (path == "/api/v1/admin/ai/referrals")
+            result = AiDetections::Referrals(db, period);
+        else if (path == "/api/v1/admin/ai/traffic")
+            result = AiDetections::Traffic(db, period);
+        else if (path == "/api/v1/admin/ai/detections")
+        {
+            const int limit = request.has_param("limit")
+                ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 200)
+                : 50;
+            const std::string source = request.has_param("source")
+                ? request.get_param_value("source") : std::string();
+            const std::string automation = request.has_param("automation")
+                ? request.get_param_value("automation") : std::string();
+            const std::string aiScraperName = request.has_param("ai_scraper_name")
+                ? request.get_param_value("ai_scraper_name") : std::string();
+            const std::string agentImpersonation = request.has_param("agent_impersonation")
+                ? request.get_param_value("agent_impersonation") : std::string();
+            const std::string agent = request.has_param("agent")
+                ? request.get_param_value("agent") : std::string();
+            result = AiDetections::Detections(db, source, automation, aiScraperName,
+                                              agentImpersonation, agent, limit);
+        }
+        if (result.status != 200)
+        {
+            Error(response, result.status,
+                  result.body.value("error", std::string("Request failed")));
+            return;
+        }
+        Success(response, result.body);
+        return;
+    }
+
+    if (path == "/api/v1/admin/captcha" || path.rfind("/api/v1/admin/captcha/", 0) == 0)
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        if (method == "GET" && path == "/api/v1/admin/captcha")
+        {
+            RespondApi(response, Captcha::GetSettings(db));
+            return;
+        }
+        if ((method == "PUT" || method == "PATCH" || method == "POST") &&
+            path == "/api/v1/admin/captcha")
+        {
+            const Captcha::ApiResult result = Captcha::UpdateSettings(db, ReadBody(request));
+            if (result.status == 200)
+                Audit(db, auth.id, "update_captcha_settings", "captcha_settings", 1, "");
+            RespondApi(response, result);
+            return;
+        }
+        if (method == "POST" && path == "/api/v1/admin/captcha/rotate-secret")
+        {
+            const Captcha::ApiResult result = Captcha::RotateVerifySecret(db);
+            if (result.status == 200)
+                Audit(db, auth.id, "rotate_captcha_secret", "captcha_settings", 1, "");
+            RespondApi(response, result);
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/captcha/verdicts")
+        {
+            const int limit = request.has_param("limit")
+                ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 200) : 50;
+            RespondApi(response, Captcha::ListVerdicts(db, limit));
+            return;
+        }
+        Error(response, 404, "Not found");
+        return;
+    }
+
+    if (path.rfind("/api/v1/admin/response-actions", 0) == 0 ||
+        path.rfind("/api/v1/admin/enforcement", 0) == 0 ||
+        path.rfind("/api/v1/admin/waf-integrations", 0) == 0 ||
+        path.rfind("/api/v1/admin/waf-blocks", 0) == 0 ||
+        path == "/api/v1/admin/actors" ||
+        path.rfind("/api/v1/admin/actors/", 0) == 0)
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const auto send = [&](const ResponseActions::ApiResult& result)
+        {
+            Respond(response, result.status, result.body);
+        };
+        if (method == "GET" && path == "/api/v1/admin/enforcement")
+        {
+            send(ResponseActions::Overview(db));
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/enforcement/mode")
+        {
+            send(ResponseActions::GetMode(db));
+            return;
+        }
+        if ((method == "PUT" || method == "POST" || method == "PATCH") &&
+            path == "/api/v1/admin/enforcement/mode")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::SetMode(db, ReadBody(request), auth.id);
+            if (result.status == 200)
+                Audit(db, auth.id, "update_enforcement_mode", "enforcement_state", 1,
+                      result.body.value("mode", std::string()));
+            send(result);
+            return;
+        }
+        if (method == "PUT" && path == "/api/v1/admin/enforcement/plan")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::SetPlan(db, ReadBody(request), auth.id);
+            if (result.status == 200)
+                Audit(db, auth.id, "update_enforcement_plan", "enforcement_state", 1,
+                      result.body.value("plan", std::string()));
+            send(result);
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/enforcement/setup")
+        {
+            send(ResponseActions::Setup(db));
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/enforcement/policy")
+        {
+            send(ResponseActions::Policy(db));
+            return;
+        }
+        if ((method == "PUT" || method == "POST") &&
+            path == "/api/v1/admin/enforcement/policy/allowlist")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::SetAllowlist(db, ReadBody(request), auth.id);
+            if (result.status == 200)
+                Audit(db, auth.id, "update_enforcement_allowlist", "edge_config", 1, "");
+            send(result);
+            return;
+        }
+        if (method == "POST" && path == "/api/v1/admin/enforcement/routes")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::CreateRoute(db, ReadBody(request), auth.id);
+            if (result.status == 201)
+                Audit(db, auth.id, "create_enforcement_route", "enforcement_route",
+                      result.body.value("id", 0LL),
+                      result.body.value("pattern", std::string()));
+            send(result);
+            return;
+        }
+        if (const auto routeId = PathId(path, R"(/api/v1/admin/enforcement/routes/([0-9]+))");
+            routeId && (method == "PUT" || method == "PATCH" || method == "DELETE"))
+        {
+            ResponseActions::ApiResult result;
+            if (method == "DELETE")
+                result = ResponseActions::DeleteRoute(db, *routeId, auth.id);
+            else
+                result = ResponseActions::UpdateRoute(db, *routeId, ReadBody(request), auth.id);
+            if (result.status == 200 || result.status == 201)
+                Audit(db, auth.id, method == "DELETE" ? "delete_enforcement_route"
+                                                       : "update_enforcement_route",
+                      "enforcement_route", *routeId, "");
+            send(result);
+            return;
+        }
+        if (method == "POST" && path == "/api/v1/admin/enforcement/machine-tokens")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::CreateMachineToken(db, ReadBody(request), auth.id);
+            if (result.status == 201)
+                Audit(db, auth.id, "create_machine_token", "machine_token",
+                      result.body.value("id", 0LL),
+                      result.body.value("prefix", std::string()));
+            send(result);
+            return;
+        }
+        if (const auto tokenId = PathId(path, R"(/api/v1/admin/enforcement/machine-tokens/([0-9]+))");
+            tokenId && method == "DELETE")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::RevokeMachineToken(db, *tokenId, auth.id);
+            if (result.status == 200)
+                Audit(db, auth.id, "revoke_machine_token", "machine_token", *tokenId, "");
+            send(result);
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/enforcement/history")
+        {
+            const std::string kind = request.has_param("kind")
+                ? request.get_param_value("kind") : std::string();
+            const std::string period = request.has_param("period")
+                ? request.get_param_value("period") : std::string();
+            const int limit = request.has_param("limit")
+                ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 200)
+                : 100;
+            send(ResponseActions::History(db, kind, period, limit));
+            return;
+        }
+        if (const auto auditId = PathId(path, R"(/api/v1/admin/enforcement/history/([0-9]+)/restore)");
+            auditId && method == "POST")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::Restore(db, *auditId, auth.id);
+            if (result.status == 200)
+                Audit(db, auth.id, "restore_enforcement_policy", "enforcement_audit",
+                      *auditId, "");
+            send(result);
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/response-actions")
+        {
+            send(ResponseActions::ListActions(db));
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/response-actions/runs")
+        {
+            const std::string outcome = request.has_param("outcome")
+                ? request.get_param_value("outcome") : std::string();
+            const std::string trigger = request.has_param("trigger")
+                ? request.get_param_value("trigger") : std::string();
+            const int limit = request.has_param("limit")
+                ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 200)
+                : 50;
+            send(ResponseActions::ListRuns(db, outcome, trigger, limit));
+            return;
+        }
+        if (method == "POST" && path == "/api/v1/admin/response-actions")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::CreateAction(db, ReadBody(request), auth.id);
+            if (result.status == 201)
+                Audit(db, auth.id, "create_response_action", "response_action",
+                      result.body.value("id", 0LL),
+                      result.body.value("name", std::string()));
+            send(result);
+            return;
+        }
+        if (const auto actionId = PathId(path, R"(/api/v1/admin/response-actions/([0-9]+))");
+            actionId)
+        {
+            ResponseActions::ApiResult result;
+            if (method == "GET")
+                result = ResponseActions::GetAction(db, *actionId);
+            else if (method == "PUT" || method == "PATCH")
+                result = ResponseActions::UpdateAction(db, *actionId, ReadBody(request), auth.id);
+            else if (method == "DELETE")
+                result = ResponseActions::DeleteAction(db, *actionId, auth.id);
+            else
+            {
+                Error(response, 405, "Method not allowed");
+                return;
+            }
+            if (result.status == 200 || result.status == 201)
+                Audit(db, auth.id,
+                      method == "DELETE" ? "delete_response_action"
+                      : method == "GET" ? "read_response_action" : "update_response_action",
+                      "response_action", *actionId, "");
+            send(result);
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/waf-integrations")
+        {
+            send(ResponseActions::ListIntegrations(db));
+            return;
+        }
+        if (method == "POST" && path == "/api/v1/admin/waf-integrations")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::CreateIntegration(db, ReadBody(request), auth.id);
+            if (result.status == 201)
+                Audit(db, auth.id, "create_waf_integration", "waf_integration",
+                      result.body.value("id", 0LL),
+                      result.body.value("name", std::string()));
+            send(result);
+            return;
+        }
+        if (path.rfind("/api/v1/admin/waf-integrations/", 0) == 0)
+        {
+            const std::string rest =
+                path.substr(std::string("/api/v1/admin/waf-integrations/").size());
+            const size_t slash = rest.find('/');
+            const std::string idText = slash == std::string::npos ? rest : rest.substr(0, slash);
+            const std::string tail = slash == std::string::npos ? std::string() : rest.substr(slash);
+            std::int64_t integrationId = 0;
+            if (Decoys::ParseId(idText, integrationId))
+            {
+                if (tail.empty() && (method == "PUT" || method == "PATCH"))
+                {
+                    const ResponseActions::ApiResult result = ResponseActions::UpdateIntegration(
+                        db, integrationId, ReadBody(request), auth.id);
+                    if (result.status == 200)
+                        Audit(db, auth.id, "update_waf_integration", "waf_integration",
+                              integrationId, "");
+                    send(result);
+                    return;
+                }
+                if (tail.empty() && method == "DELETE")
+                {
+                    const ResponseActions::ApiResult result =
+                        ResponseActions::DeleteIntegration(db, integrationId, auth.id);
+                    if (result.status == 200)
+                        Audit(db, auth.id, "delete_waf_integration", "waf_integration",
+                              integrationId, "");
+                    send(result);
+                    return;
+                }
+                if (tail == "/test" && method == "POST")
+                {
+                    const ResponseActions::ApiResult result =
+                        ResponseActions::TestIntegration(db, integrationId, auth.id);
+                    if (result.status == 200)
+                        Audit(db, auth.id, "test_waf_integration", "waf_integration",
+                              integrationId, "");
+                    send(result);
+                    return;
+                }
+                if (tail == "/zone-check" && method == "POST")
+                {
+                    const ResponseActions::ApiResult result =
+                        ResponseActions::ZoneCheck(db, integrationId, auth.id);
+                    if (result.status == 200)
+                        Audit(db, auth.id, "zone_check_waf_integration", "waf_integration",
+                              integrationId, "");
+                    send(result);
+                    return;
+                }
+                if (tail == "/blocks" && method == "GET")
+                {
+                    send(ResponseActions::ListBlocks(db, integrationId));
+                    return;
+                }
+                if (tail == "/blocks" && method == "POST")
+                {
+                    const ResponseActions::ApiResult result = ResponseActions::BlockAddress(
+                        db, integrationId, ReadBody(request), auth.id);
+                    if (result.status == 201)
+                        Audit(db, auth.id, "block_waf_address", "waf_ip_block",
+                              result.body.value("id", 0LL),
+                              result.body.value("address", std::string()));
+                    send(result);
+                    return;
+                }
+            }
+            Error(response, 404, "Not found");
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/waf-blocks")
+        {
+            send(ResponseActions::ListBlocks(db, 0));
+            return;
+        }
+        if (const auto blockId = PathId(path, R"(/api/v1/admin/waf-blocks/([0-9]+))");
+            blockId && method == "DELETE")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::DeleteBlock(db, *blockId, auth.id);
+            if (result.status == 200)
+                Audit(db, auth.id, "delete_waf_block", "waf_ip_block", *blockId, "");
+            send(result);
+            return;
+        }
+        if (method == "GET" && path == "/api/v1/admin/actors")
+        {
+            const std::string slice = request.has_param("slice")
+                ? request.get_param_value("slice") : std::string();
+            const int limit = request.has_param("limit")
+                ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 200)
+                : 100;
+            send(ResponseActions::ListActors(db, slice, limit));
+            return;
+        }
+        if (method == "GET" && path.rfind("/api/v1/admin/actors/", 0) == 0)
+        {
+            const std::string actorId =
+                path.substr(std::string("/api/v1/admin/actors/").size());
+            if (actorId.empty() || actorId.find('/') != std::string::npos)
+            {
+                Error(response, 404, "Actor not found");
+                return;
+            }
+            send(ResponseActions::GetActor(db, actorId));
+            return;
+        }
+        Error(response, 404, "Not found");
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/edge/config")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        Success(response, EdgeSensor::ConfigJson(EdgeSensor::LoadConfig(db)));
+        return;
+    }
+
+    if (method == "PUT" && path == "/api/v1/admin/edge/config")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const Json body = ReadBody(request);
+        EdgeSensor::Config updated;
+        std::string error;
+        if (!EdgeSensor::ApplyConfigUpdate(db, body, updated, error))
+        {
+            Error(response, 400, error.empty() ? "Invalid edge sensor config" : error);
+            return;
+        }
+        Audit(db, auth.id, "update_edge_sensor_config", "edge_config", 1);
+        Success(response, EdgeSensor::ConfigJson(updated));
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/edge/requests")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const int limit = request.has_param("limit")
+            ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 100) : 50;
+        Json requests = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT id, ip_hash, method, page_path, user_agent, agent, flags, score, "
+                 "verdict, proof_method, delegated, rdns_host, action, mode, handshake_class, "
+                 "created_at, updated_at, ai_scraper_name, ai_scraper_operator, "
+                 "ai_scraper_category, ai_scraper_score, ai_scraper_confidence, "
+                 "referrer_origin, landing_path, llm_platform, llm_category, "
+                 "llm_referral_signal FROM edge_requests ORDER BY id DESC LIMIT ?", limit))
+        {
+            Json flags = Json::parse(row.value("flags", std::string("[]")), nullptr, false);
+            requests.push_back({
+                {"id", row["id"]},
+                {"ipHash", row["ip_hash"]},
+                {"method", row["method"]},
+                {"path", row["page_path"]},
+                {"userAgent", row["user_agent"]},
+                {"agent", row["agent"]},
+                {"flags", flags.is_array() ? flags : Json::array()},
+                {"score", row["score"]},
+                {"verdict", row["verdict"]},
+                {"proofMethod", row["proof_method"]},
+                {"delegated", row.value("delegated", 0LL) != 0},
+                {"rdnsHost", row["rdns_host"]},
+                {"action", row["action"]},
+                {"mode", row["mode"]},
+                {"handshakeClass", row["handshake_class"]},
+                {"aiScraperName", row["ai_scraper_name"]},
+                {"aiScraperOperator", row["ai_scraper_operator"]},
+                {"aiScraperCategory", row["ai_scraper_category"]},
+                {"aiScraperScore", row["ai_scraper_score"]},
+                {"aiScraperConfidence", row["ai_scraper_confidence"]},
+                {"referrerOrigin", row["referrer_origin"]},
+                {"landingPath", row["landing_path"]},
+                {"llmPlatform", row["llm_platform"]},
+                {"llmCategory", row["llm_category"]},
+                {"llmReferralSignal", row["llm_referral_signal"]},
+                {"createdAt", row["created_at"]},
+                {"updatedAt", row["updated_at"]},
+            });
+        }
+        Success(response, {{"requests", requests}});
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/edge/summary")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const EdgeSensor::Config config = EdgeSensor::LoadConfig(db);
+        const Json last = db.One("SELECT MAX(created_at) AS last_seen FROM edge_requests");
+        const std::string lastSeen = last.is_object() && last.contains("last_seen") &&
+                last["last_seen"].is_string()
+            ? last["last_seen"].get<std::string>() : std::string();
+        const auto countSince = [&](const std::string& sql, const std::string& since)
+        {
+            const Json row = db.One(sql, since);
+            return row.is_object() ? row.value("count", 0LL) : 0LL;
+        };
+        const std::string dayAgo = AfterSeconds(-86400);
+        const std::string weekAgo = AfterSeconds(-604800);
+        const long long requests24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests WHERE created_at >= ?", dayAgo);
+        const long long requests7d = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests WHERE created_at >= ?", weekAgo);
+        const Json totalRow = db.One("SELECT COUNT(*) AS count FROM edge_requests");
+        const long long requestsTotal = totalRow.is_object()
+            ? totalRow.value("count", 0LL) : 0LL;
+        const long long impersonations24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests "
+            "WHERE verdict = 'agent_impersonation' AND created_at >= ?", dayAgo);
+        const long long verifiedCrawlers24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests "
+            "WHERE verdict = 'verified_crawler' AND created_at >= ?", dayAgo);
+        const long long scriptedClients24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests "
+            "WHERE flags LIKE '%\"scripted_http_client\"%' AND created_at >= ?", dayAgo);
+        const long long blocked24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests "
+            "WHERE action = 'blocked' AND created_at >= ?", dayAgo);
+        const long long wouldBlock24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests "
+            "WHERE action = 'would_block' AND created_at >= ?", dayAgo);
+        const long long activeClearances = countSince(
+            "SELECT COUNT(*) AS count FROM edge_clearances WHERE expires_at > ?", Now());
+        const long long aiScrapers24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests "
+            "WHERE ai_scraper_name != '' AND created_at >= ?", dayAgo);
+        const long long aiCrawls24h = countSince(
+            "SELECT COUNT(*) AS count FROM edge_requests WHERE created_at >= ? "
+            "AND ai_scraper_category IN ('training_crawler', 'ai_search_crawler', "
+            "'commercial_scraper')", dayAgo);
+        Json agents = Json::array();
+        for (const Json& row : db.Rows(
+                 "SELECT agent, COUNT(*) AS requests FROM edge_requests "
+                 "WHERE agent != '' AND created_at >= ? GROUP BY agent "
+                 "ORDER BY requests DESC, agent LIMIT 10", weekAgo))
+            agents.push_back({{"agent", row["agent"]}, {"requests", row["requests"]}});
+        Success(response, {{"enabled", config.enabled},
+                           {"mode", config.mode},
+                           {"sampleRate", config.sampleRate},
+                           {"lastRequestAt", lastSeen},
+                           {"requests24h", requests24h},
+                           {"requests7d", requests7d},
+                           {"requestsTotal", requestsTotal},
+                           {"impersonations24h", impersonations24h},
+                           {"verifiedCrawlers24h", verifiedCrawlers24h},
+                           {"scriptedClients24h", scriptedClients24h},
+                           {"blocked24h", blocked24h},
+                           {"wouldBlock24h", wouldBlock24h},
+                           {"activeClearances", activeClearances},
+                           {"aiScrapers24h", aiScrapers24h},
+                           {"aiCrawls24h", aiCrawls24h},
+                           {"agents", agents}});
+        return;
+    }
+
+    if (method == "GET" &&
+        (path == "/api/v1/admin/verified-agents/overview" ||
+         path == "/api/v1/admin/verified-agents/agents" ||
+         path == "/api/v1/admin/verified-agents/handshakes" ||
+         path == "/api/v1/admin/verified-agents/detections"))
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const std::string period = request.has_param("period")
+            ? request.get_param_value("period") : std::string("24h");
+        std::string error;
+        Json report;
+        if (path == "/api/v1/admin/verified-agents/overview")
+            report = AgentIdentity::OverviewReport(db, period, error);
+        else if (path == "/api/v1/admin/verified-agents/agents")
+            report = AgentIdentity::AgentsReport(db, period, error);
+        else if (path == "/api/v1/admin/verified-agents/handshakes")
+            report = AgentIdentity::HandshakesReport(db, period, !telemetrySecret.empty(),
+                                                     error);
+        else
+        {
+            const std::string agent = request.has_param("agent")
+                ? request.get_param_value("agent") : std::string();
+            const std::string verdict = request.has_param("verdict")
+                ? request.get_param_value("verdict") : std::string();
+            const int limit = request.has_param("limit")
+                ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 200) : 50;
+            report = AgentIdentity::DetectionsReport(db, period, agent, verdict, limit,
+                                                     error);
+        }
+        if (!error.empty())
+        {
+            Error(response, 400, error);
+            return;
+        }
+        Success(response, report);
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/verified-agents/keys")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        Success(response, AgentIdentity::ListKeys(db));
+        return;
+    }
+
+    if (method == "POST" && path == "/api/v1/admin/verified-agents/keys")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const Json body = ReadBody(request);
+        Json result;
+        std::string error;
+        if (!AgentIdentity::ImportKey(db, body, result, error))
+        {
+            Error(response, 400, error.empty() ? "Invalid trusted key" : error);
+            return;
+        }
+        Audit(db, auth.id, "import_verified_agent_key", "agent_keys", 0,
+              result.value("provider", std::string()) + ":" +
+                  result.value("agent", std::string()));
+        Success(response, result, 201);
+        return;
+    }
+
+    if (method == "POST" && path == "/api/v1/decoy-deliveries")
+    {
+        const Decoys::ApiResult result = Decoys::IngestDeliveries(db, request);
+        Respond(response, result.status, result.body);
+        return;
+    }
+    if (method == "POST" && path == "/api/v1/detect")
+    {
+        const Decoys::ApiResult result = Decoys::KeySubmitDetection(db, request);
+        Respond(response, result.status, result.body);
+        return;
+    }
+    if (method == "GET" && path == "/api/v1/detections")
+    {
+        const Decoys::ApiResult result =
+            Decoys::KeyListDetections(db, request, false, decoyRuntime);
+        Respond(response, result.status, result.body);
+        return;
+    }
+    if ((method == "GET" || method == "POST") && path == "/api/v1/auth/validate-key")
+    {
+        const Decoys::ApiResult result = Decoys::KeyValidate(db, request);
+        Respond(response, result.status, result.body);
+        return;
+    }
+    if ((method == "GET" || method == "POST") && path == "/api/automation/v1/connection")
+    {
+        const Decoys::ApiResult result = Decoys::KeyConnection(db, request, decoyRuntime);
+        Respond(response, result.status, result.body);
+        return;
+    }
+    if (method == "GET" && path == "/api/automation/v1/detections")
+    {
+        const Decoys::ApiResult result =
+            Decoys::KeyListDetections(db, request, true, decoyRuntime);
+        Respond(response, result.status, result.body);
+        return;
+    }
+    if (path == "/api/v1/domains" || path.rfind("/api/v1/domains/", 0) == 0)
+    {
+        Decoys::ApiResult result;
+        bool handled = true;
+        if (path == "/api/v1/domains" && method == "GET")
+            result = Decoys::KeyListDomains(db, request, decoyRuntime);
+        else if (path == "/api/v1/domains" && method == "POST")
+            result = Decoys::KeyCreateDomain(db, request, decoyRuntime);
+        else if (path.rfind("/api/v1/domains/", 0) == 0)
+        {
+            const std::string rest = path.substr(std::string("/api/v1/domains/").size());
+            const size_t slash = rest.find('/');
+            std::int64_t domainId = 0;
+            if (slash != std::string::npos && rest.substr(slash) == "/verify" &&
+                method == "POST" && Decoys::ParseId(rest.substr(0, slash), domainId))
+                result = Decoys::KeyVerifyDomain(db, request, domainId, decoyRuntime);
+            else if (slash == std::string::npos && method == "DELETE" &&
+                     Decoys::ParseId(rest, domainId))
+                result = Decoys::KeyDeleteDomain(db, request, domainId);
+            else
+                handled = false;
+        }
+        else
+            handled = false;
+        if (handled)
+        {
+            Respond(response, result.status, result.body);
+            return;
+        }
+        Error(response, 404, "Not found");
+        return;
+    }
+
+    if (path.rfind("/api/v1/admin/decoy", 0) == 0 ||
+        path == "/api/v1/admin/endpoint-metrics" ||
+        path.rfind("/api/v1/admin/properties", 0) == 0 ||
+        path.rfind("/api/v1/admin/api-keys", 0) == 0)
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!IsAdmin(auth, response))
+            return;
+        const auto send = [&](const Decoys::ApiResult& result)
+        {
+            Respond(response, result.status, result.body);
+        };
+        if (path == "/api/v1/admin/decoys" && method == "GET")
+        {
+            send(Decoys::List(db, request, decoyRuntime));
+            return;
+        }
+        if (path == "/api/v1/admin/decoys" && method == "POST")
+        {
+            const Decoys::ApiResult result = Decoys::Create(db, ReadBody(request), decoyRuntime);
+            if (result.status == 201)
+                Audit(db, auth.id, "create_decoy", "decoys", result.body.value("id", 0LL),
+                      result.body.value("short_code", std::string()));
+            send(result);
+            return;
+        }
+        if (path.rfind("/api/v1/admin/decoys/", 0) == 0)
+        {
+            const std::string rest =
+                path.substr(std::string("/api/v1/admin/decoys/").size());
+            const size_t slash = rest.find('/');
+            std::int64_t decoyId = 0;
+            if (slash == std::string::npos && Decoys::ParseId(rest, decoyId))
+            {
+                if (method == "GET")
+                {
+                    send(Decoys::Get(db, decoyId, decoyRuntime));
+                    return;
+                }
+                if (method == "PATCH")
+                {
+                    const Decoys::ApiResult result =
+                        Decoys::Update(db, decoyId, ReadBody(request), decoyRuntime);
+                    if (result.status == 200)
+                        Audit(db, auth.id, "update_decoy", "decoys", decoyId, "");
+                    send(result);
+                    return;
+                }
+                if (method == "DELETE")
+                {
+                    const Decoys::ApiResult result = Decoys::Delete(db, decoyId);
+                    if (result.status == 200)
+                        Audit(db, auth.id, "delete_decoy", "decoys", decoyId, "");
+                    send(result);
+                    return;
+                }
+            }
+            else if (slash != std::string::npos &&
+                     rest.substr(slash) == "/detections" && method == "GET" &&
+                     Decoys::ParseId(rest.substr(0, slash), decoyId))
+            {
+                send(Decoys::ListDetections(db, request, true, decoyId));
+                return;
+            }
+        }
+        if (path == "/api/v1/admin/endpoint-metrics" && method == "GET")
+        {
+            send(Decoys::EndpointMetrics(db, request));
+            return;
+        }
+        if (path.rfind("/api/v1/admin/decoy-detections/", 0) == 0 && method == "GET")
+        {
+            const std::string rest =
+                path.substr(std::string("/api/v1/admin/decoy-detections/").size());
+            const size_t slash = rest.find('/');
+            std::int64_t detectionId = 0;
+            if (slash != std::string::npos && rest.substr(slash) == "/context" &&
+                Decoys::ParseId(rest.substr(0, slash), detectionId))
+            {
+                send(Decoys::DetectionContext(db, detectionId));
+                return;
+            }
+        }
+        if (path == "/api/v1/admin/decoy-detections" && method == "GET")
+        {
+            send(Decoys::ListDetections(db, request, false, 0));
+            return;
+        }
+        if (path == "/api/v1/admin/decoy-domains" && method == "GET")
+        {
+            send(Decoys::ListDomains(db, request, decoyRuntime));
+            return;
+        }
+        if (path == "/api/v1/admin/decoy-domains" && method == "POST")
+        {
+            const Decoys::ApiResult result =
+                Decoys::CreateDomain(db, ReadBody(request), decoyRuntime);
+            if (result.status == 201)
+                Audit(db, auth.id, "create_decoy_domain", "decoy_domains",
+                      result.body.value("id", 0LL), result.body.value("domain", std::string()));
+            send(result);
+            return;
+        }
+        if (path.rfind("/api/v1/admin/decoy-domains/", 0) == 0)
+        {
+            const std::string rest =
+                path.substr(std::string("/api/v1/admin/decoy-domains/").size());
+            const size_t slash = rest.find('/');
+            std::int64_t domainId = 0;
+            if (slash != std::string::npos && rest.substr(slash) == "/verify" &&
+                method == "POST" && Decoys::ParseId(rest.substr(0, slash), domainId))
+            {
+                const Decoys::ApiResult result =
+                    Decoys::VerifyDomain(db, domainId, ReadBody(request), decoyRuntime);
+                if (result.status == 200)
+                    Audit(db, auth.id, "verify_decoy_domain", "decoy_domains", domainId, "");
+                send(result);
+                return;
+            }
+            if (slash == std::string::npos && method == "DELETE" &&
+                Decoys::ParseId(rest, domainId))
+            {
+                const Decoys::ApiResult result = Decoys::DeleteDomain(db, domainId);
+                if (result.status == 200)
+                    Audit(db, auth.id, "delete_decoy_domain", "decoy_domains", domainId, "");
+                send(result);
+                return;
+            }
+        }
+        if (path == "/api/v1/admin/properties" && method == "GET")
+        {
+            send(Decoys::ListProperties(db, request));
+            return;
+        }
+        if (path == "/api/v1/admin/properties" && method == "POST")
+        {
+            const Decoys::ApiResult result = Decoys::CreateProperty(db, ReadBody(request));
+            if (result.status == 201)
+                Audit(db, auth.id, "create_property", "properties",
+                      result.body.value("id", 0LL), "");
+            send(result);
+            return;
+        }
+        if (path == "/api/v1/admin/api-keys" && method == "GET")
+        {
+            send(Decoys::ListApiKeys(db, request));
+            return;
+        }
+        if (path == "/api/v1/admin/api-keys" && method == "POST")
+        {
+            const Decoys::ApiResult result = Decoys::CreateApiKey(db, ReadBody(request));
+            if (result.status == 201)
+                Audit(db, auth.id, "create_api_key", "api_keys",
+                      result.body.value("id", 0LL),
+                      result.body.value("scopes", Json::array()).dump());
+            send(result);
+            return;
+        }
+        if (path.rfind("/api/v1/admin/api-keys/", 0) == 0 && method == "DELETE")
+        {
+            std::int64_t keyId = 0;
+            if (Decoys::ParseId(path.substr(std::string("/api/v1/admin/api-keys/").size()),
+                                keyId))
+            {
+                const Decoys::ApiResult result = Decoys::RevokeApiKey(db, keyId);
+                if (result.status == 200)
+                    Audit(db, auth.id, "revoke_api_key", "api_keys", keyId, "");
+                send(result);
+                return;
+            }
+        }
+        Error(response, 404, "Not found");
+        return;
+    }
+
     if (method == "POST" && path == "/api/v1/reports")
     {
         AuthUser auth;
@@ -2237,11 +4049,19 @@ int RunApiServer(const std::string& host, int port,
                  const std::filesystem::path& assetDirectory,
                  const std::filesystem::path& webDirectory,
                  const std::string& publicBaseUrl,
-                 const std::string& deviceIdHmacSecret)
+                 const std::string& deviceIdHmacSecret,
+                 const std::string& telemetrySecret)
 {
     std::filesystem::create_directories(assetDirectory);
     const std::string landingPage = LoadWebPage(webDirectory, "index.html");
     const std::string comparisonPage = LoadWebPage(webDirectory, "compare.html");
+    const std::string adminPage = LoadWebPage(webDirectory, "admin.html");
+    const std::string adminCss = LoadWebPage(webDirectory, "admin.css");
+    const std::string adminJs = LoadWebPage(webDirectory, "admin.js");
+    const std::string botDetectionScript = LoadWebPage(webDirectory, "bot-detection.js");
+    const std::string authPage = LoadWebPage(webDirectory, "auth.html");
+    const std::string authJs = LoadWebPage(webDirectory, "auth.js");
+    const std::string captchaScript = LoadWebPage(webDirectory, "klyro-captcha.js");
 
     Database database(databasePath);
     database.Migrate(migrationDirectory);
@@ -2255,14 +4075,39 @@ int RunApiServer(const std::string& host, int port,
     });
 
     std::mutex databaseMutex;
+    std::atomic<bool> edgeWorkerStop{false};
+    std::thread edgeWorker([&]
+    {
+        EdgeSensor::RunVerificationWorker(database, databaseMutex, edgeWorkerStop);
+    });
+    std::atomic<bool> trustWorkerStop{false};
+    std::thread trustWorker([&]
+    {
+        AgentIdentity::RunTrustWorker(database, databaseMutex, trustWorkerStop);
+    });
+    std::atomic<bool> responseWorkerStop{false};
+    std::thread responseWorker([&]
+    {
+        ResponseActions::RunWorker(database, databaseMutex, responseWorkerStop);
+    });
+    const Decoys::Runtime decoyRuntime = Decoys::MakeRuntime(publicBaseUrl);
+    Captcha::Runtime captchaRuntime = Captcha::MakeRuntime();
     const auto dispatch = [&](const httplib::Request& request, httplib::Response& response)
     {
         std::lock_guard<std::mutex> lock(databaseMutex);
         try
         {
+            const std::string ipHash =
+                EdgeIpHash(deviceIdHmacSecret, ClientAddress(request));
+            if (Decoys::Serve(database, request, response, ipHash, decoyRuntime))
+                return;
+            if (EdgeSensor::Observe(database, request, response, ipHash,
+                                    publicBaseUrl, telemetrySecret))
+                return;
             HandleRequest(database, assetDirectory, landingPage, comparisonPage,
-                          publicBaseUrl, deviceIdHmacSecret,
-                          request, response);
+                          authPage, authJs, adminPage, adminCss, adminJs, botDetectionScript,
+                          captchaScript, publicBaseUrl, deviceIdHmacSecret, telemetrySecret,
+                          decoyRuntime, captchaRuntime, request, response);
         }
         catch (const std::exception& exception)
         {
@@ -2281,7 +4126,17 @@ int RunApiServer(const std::string& host, int port,
     server.new_task_queue = [] { return new httplib::ThreadPool(8); };
 
     std::cout << "Klyro C++ API listening on " << host << ':' << port << '\n';
-    if (!server.listen(host.c_str(), port))
+    const bool listening = server.listen(host.c_str(), port);
+    edgeWorkerStop.store(true);
+    trustWorkerStop.store(true);
+    responseWorkerStop.store(true);
+    if (edgeWorker.joinable())
+        edgeWorker.join();
+    if (trustWorker.joinable())
+        trustWorker.join();
+    if (responseWorker.joinable())
+        responseWorker.join();
+    if (!listening)
     {
         std::cerr << "Could not bind API server on " << host << ':' << port << '\n';
         return 1;

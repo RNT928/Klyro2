@@ -15,7 +15,17 @@ pkg_check_modules(HTTPLIB REQUIRED IMPORTED_TARGET cpp-httplib)
 add_executable(klyro-backend
     src/main.cpp
     src/ApiServer.cpp
+    src/AgentIdentity.cpp
+    src/AiDetections.cpp
+    src/Captcha.cpp
+    src/CaptchaState.cpp
+    src/CaptchaObservation.cpp
+    src/CaptchaDetection.cpp
+    src/CaptchaEngine.cpp
     src/Database.cpp
+    src/Decoys.cpp
+    src/EdgeSensor.cpp
+    src/ResponseActions.cpp
 )
 target_include_directories(klyro-backend PRIVATE src)
 target_link_libraries(klyro-backend
@@ -23,6 +33,7 @@ target_link_libraries(klyro-backend
     nlohmann_json::nlohmann_json
     SQLite::SQLite3
     OpenSSL::Crypto
+    OpenSSL::SSL
     Threads::Threads
     PkgConfig::HTTPLIB
 )
