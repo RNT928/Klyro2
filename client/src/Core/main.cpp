@@ -463,6 +463,7 @@ static int RunApp()
     std::string signupDisplayName;
     bool authScreen = true;
     bool signupMode = false;
+    int authKeyEvents = 0;
     int activeTextField = 0;
     bool backspaceWasDown = false;
     std::string authStatus = startupResult.ok ? "" : startupResult.message;
@@ -2314,6 +2315,7 @@ static int RunApp()
                 if (loginUsername.size() > 32) loginUsername.resize(32);
                 if (loginPassword.size() > 128) loginPassword.resize(128);
                 if (signupDisplayName.size() > 32) signupDisplayName.resize(32);
+                authKeyEvents += static_cast<int>(typedText.size());
             }
             else if (chatOpen && !openedChatThisFrame)
             {
@@ -2372,6 +2374,7 @@ static int RunApp()
                                      &signupDisplayName;
                 if (!field->empty())
                     field->pop_back();
+                ++authKeyEvents;
             }
             else if (chatOpen && !chatInput.empty())
             {
@@ -2769,51 +2772,34 @@ static int RunApp()
                 {
                     result = api.Signup(loginUsername,
                                         loginPassword,
-                                        signupDisplayName.empty() ? loginUsername : signupDisplayName);
-                    if (result.ok)
-                    {
-                        result = api.Login(loginUsername, loginPassword);
-                        if (result.ok)
-                        {
-                            authScreen = false;
-                            homeScreen = true;
-                            myGameRatings.clear();
-                            const bool sessionSaved = saveAuthSession();
-                            authStatus = sessionSaved ? "Signed in" :
-                                "Sign-in will not be remembered on this device";
-                            authStatusIsError = !sessionSaved;
-                            const ApiResult gamesResult = api.FetchGames();
-                            gameCatalogError = gamesResult.ok ? "" : gamesResult.message;
-                            if (!gamesResult.ok)
-                            {
-                                pageStatus = "Could not load server games: " + gamesResult.message;
-                                pageStatusIsError = true;
-                            }
-                        }
-                    }
+                                        signupDisplayName.empty() ? loginUsername : signupDisplayName,
+                                        authKeyEvents);
+                    if (result.ok && !api.IsLoggedIn())
+                        result = api.Login(loginUsername, loginPassword, authKeyEvents);
                 }
                 else
                 {
-                    result = api.Login(loginUsername, loginPassword);
-                    if (result.ok)
+                    result = api.Login(loginUsername, loginPassword, authKeyEvents);
+                }
+                if (result.ok)
+                {
+                    authKeyEvents = 0;
+                    authScreen = false;
+                    homeScreen = true;
+                    myGameRatings.clear();
+                    const bool sessionSaved = saveAuthSession();
+                    authStatus = sessionSaved ? "Signed in" :
+                        "Sign-in will not be remembered on this device";
+                    authStatusIsError = !sessionSaved;
+                    const ApiResult gamesResult = api.FetchGames();
+                    gameCatalogError = gamesResult.ok ? "" : gamesResult.message;
+                    if (!gamesResult.ok)
                     {
-                        authScreen = false;
-                        homeScreen = true;
-                        myGameRatings.clear();
-                        const bool sessionSaved = saveAuthSession();
-                        authStatus = sessionSaved ? "Signed in" :
-                            "Sign-in will not be remembered on this device";
-                        authStatusIsError = !sessionSaved;
-                        const ApiResult gamesResult = api.FetchGames();
-                        gameCatalogError = gamesResult.ok ? "" : gamesResult.message;
-                        if (!gamesResult.ok)
-                        {
-                            pageStatus = "Could not load server games: " + gamesResult.message;
-                            pageStatusIsError = true;
-                        }
+                        pageStatus = "Could not load server games: " + gamesResult.message;
+                        pageStatusIsError = true;
                     }
                 }
-                if (!result.ok)
+                else
                 {
                     authStatus = result.message;
                     authStatusIsError = true;

@@ -1,16 +1,49 @@
 #include "ApiClient.h"
+#include "ProofOfWork.h"
 
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #include <httplib.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <iomanip>
 #include <memory>
 #include <sstream>
 #include <thread>
 #include <cctype>
 
+#ifndef KLYRO_CLIENT_VERSION
+#define KLYRO_CLIENT_VERSION "0.0.0"
+#endif
+
 namespace {
+
+std::string ClientUserAgent()
+{
+    return std::string("KlyroClient/") + KLYRO_CLIENT_VERSION;
+}
+
+bool ReadBool(const nlohmann::json& data, const char* key, bool fallback)
+{
+    const auto it = data.find(key);
+    return it != data.end() && it->is_boolean() ? it->get<bool>() : fallback;
+}
+
+std::string ReadString(const nlohmann::json& data, const char* key)
+{
+    const auto it = data.find(key);
+    return it != data.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
+bool ReadInteger(const nlohmann::json& data, const char* key, std::int64_t& value)
+{
+    const auto it = data.find(key);
+    if (it == data.end() || !it->is_number_integer())
+        return false;
+    value = it->get<std::int64_t>();
+    return true;
+}
 
 std::string EncodeQueryParameter(const std::string& value)
 {
@@ -53,6 +86,10 @@ ApiClient::ApiClient(std::string host, int port, std::string configurationError)
         m_Port = std::stoi(m_Host.substr(portSeparator + 1));
         m_Host.erase(portSeparator);
     }
+    const bool defaultPort = (m_SSL && m_Port == 443) || (!m_SSL && m_Port == 80);
+    m_Origin = std::string(m_SSL ? "https://" : "http://") + m_Host;
+    if (!defaultPort)
+        m_Origin += ":" + std::to_string(m_Port);
 }
 
 bool ApiClient::FetchServerUrlFromGitHub(std::string& serverUrl, std::string& error)
@@ -122,7 +159,8 @@ bool ApiClient::FetchServerUrlFromGitHub(std::string& serverUrl, std::string& er
 
 ApiResult ApiClient::Request(const char* method, const std::string& path,
                              const nlohmann::json& body, bool authenticated,
-                             int connectionTimeoutMs, int readTimeoutMs)
+                             int connectionTimeoutMs, int readTimeoutMs,
+                             const std::vector<std::pair<std::string, std::string>>& extraHeaders)
 {
     if (!m_ConfigurationError.empty())
         return {false, 0, m_ConfigurationError, nlohmann::json::object()};
@@ -131,6 +169,8 @@ ApiResult ApiClient::Request(const char* method, const std::string& path,
 
     httplib::Headers headers;
     headers.emplace("Content-Type", "application/json");
+    for (const auto& header : extraHeaders)
+        headers.emplace(header.first, header.second);
     if (authenticated && !m_Token.empty())
         headers.emplace("Authorization", "Bearer " + m_Token);
 
@@ -209,25 +249,177 @@ void ApiClient::ParseUser(const nlohmann::json& data)
     m_CurrentUser.balance = data.value("balance", 0LL);
 }
 
-ApiResult ApiClient::Login(const std::string& username, const std::string& password)
+ApiResult ApiClient::AcquireCaptchaToken(const std::string& action, int keyEvents)
 {
-    ApiResult result = Request("POST", "/api/v1/auth/login",
-                               {{"username", username}, {"password", password}});
-    if (result.ok)
+    ApiResult config = Request("GET", "/api/v1/captcha/config", {}, false, 5000, 5000);
+    if (!config.ok)
+        return {false, config.status, "Could not load the security check. Try again.",
+                nlohmann::json::object()};
+
+    const bool enabled = ReadBool(config.data, "enabled", false);
+    const char* protectionKey = action == "signup" ? "signupEnabled" : "loginEnabled";
+    if (!enabled || !ReadBool(config.data, protectionKey, false))
+        return {true, 200, "Success", {{"required", false}, {"token", ""}}};
+
+    const std::string siteKey = ReadString(config.data, "siteKey");
+    const std::string userAgent = ClientUserAgent();
+    const std::vector<std::pair<std::string, std::string>> headers = {
+        {"Accept", "application/json"},
+        {"Accept-Language", "en-US,en;q=0.9"},
+        {"Accept-Encoding", "gzip, deflate"},
+        {"User-Agent", userAgent},
+        {"Origin", m_Origin},
+    };
+
+    const auto receivedAt = std::chrono::steady_clock::now();
+    ApiResult challenge = Request(
+        "GET",
+        "/api/v1/captcha/challenge?siteKey=" + EncodeQueryParameter(siteKey) +
+            "&protocolVersions=1",
+        {}, false, 5000, 8000, headers);
+    if (!challenge.ok)
+        return {false, challenge.status, "Could not start the security check. Try again.",
+                nlohmann::json::object()};
+
+    std::int64_t protocolVersion = 0;
+    std::int64_t difficulty = 0;
+    std::int64_t minAgeMs = 0;
+    const std::string challengeId = ReadString(challenge.data, "challengeId");
+    const std::string prefix = ReadString(challenge.data, "prefix");
+    const std::string challengeNonce = ReadString(challenge.data, "nonce");
+    if (!ReadInteger(challenge.data, "protocolVersion", protocolVersion) ||
+        protocolVersion != 1 || challengeId.empty() || prefix.empty() ||
+        challengeNonce.empty() || !ReadInteger(challenge.data, "difficulty", difficulty) ||
+        difficulty < 1 || difficulty > 8)
     {
-        if (result.data.contains("token"))
-            m_Token = result.data["token"].get<std::string>();
-        ParseUser(result.data);
+        return {false, challenge.status, "The security check sent an invalid challenge.",
+                nlohmann::json::object()};
     }
+    if (!ReadInteger(challenge.data, "minAgeMs", minAgeMs) || minAgeMs < 0)
+        minAgeMs = 0;
+    minAgeMs = std::min<std::int64_t>(minAgeMs, 30000);
+
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    nlohmann::json signals = {
+        {"meta", {
+            {"widgetId", "klyro-desktop"},
+            {"siteKey", siteKey},
+            {"action", action},
+            {"challengeNonce", challengeNonce},
+            {"timestamp", nowMs},
+            {"userAgent", userAgent},
+        }},
+        {"environmental", {
+            {"nativeClient", true},
+            {"webdriver", false},
+        }},
+        {"behavioral", {
+            {"totalPoints", 0},
+            {"keyEvents", std::max(0, keyEvents)},
+        }},
+    };
+    const std::string signalsJson = signals.dump();
+    const std::string signalsHash = KlyroPoW::Sha256Hex(signalsJson);
+    if (signalsHash.empty())
+        return {false, 0, "Could not hash the security check request.",
+                nlohmann::json::object()};
+
+    const KlyroPoW::SolveResult solved =
+        KlyroPoW::Solve(prefix, signalsHash, static_cast<int>(difficulty));
+    if (!solved.ok)
+        return {false, 0, "Could not solve the security check. Try again.",
+                nlohmann::json::object()};
+
+    const std::int64_t elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - receivedAt).count();
+    const std::int64_t waitMs = minAgeMs + 50;
+    if (elapsed < waitMs)
+        std::this_thread::sleep_for(std::chrono::milliseconds(waitMs - elapsed));
+
+    nlohmann::json verifyBody = {
+        {"siteKey", siteKey},
+        {"action", action},
+        {"signals", signals},
+        {"signalsJson", signalsJson},
+        {"powSolution", {
+            {"challengeId", challengeId},
+            {"nonce", solved.solution.nonce},
+            {"hash", solved.solution.hash},
+            {"signalsHash", signalsHash},
+        }},
+        {"powTiming", {
+            {"duration", solved.solution.durationMs},
+            {"iterations", solved.solution.iterations},
+            {"difficulty", difficulty},
+        }},
+    };
+    ApiResult verified =
+        Request("POST", "/api/v1/captcha/verify", verifyBody, false, 5000, 10000, headers);
+    if (!verified.ok)
+        return {false, verified.status, "The security check is unavailable. Try again.",
+                nlohmann::json::object()};
+
+    const std::string token = ReadString(verified.data, "token");
+    if (!ReadBool(verified.data, "success", false) || token.empty())
+    {
+        std::string message = "The security check was not accepted. Try again.";
+        if (ReadString(verified.data, "reason") == "rate_limited")
+            message = "Too many security checks. Wait a moment and try again.";
+        return {false, verified.status, message, nlohmann::json::object()};
+    }
+    return {true, 200, "Success", {{"required", true}, {"token", token}}};
+}
+
+ApiResult ApiClient::Login(const std::string& username, const std::string& password,
+                          int keyEvents)
+{
+    ApiResult captcha = AcquireCaptchaToken("login", keyEvents);
+    if (!captcha.ok)
+        return captcha;
+    nlohmann::json payload = {{"username", username}, {"password", password}};
+    if (captcha.data.value("required", false))
+        payload["captchaToken"] = captcha.data.value("token", std::string());
+    const std::vector<std::pair<std::string, std::string>> headers = {{"Origin", m_Origin}};
+    ApiResult result = Request("POST", "/api/v1/auth/web/login", payload, false, 3000, 5000,
+                               headers);
+    if (!result.ok)
+    {
+        const std::string code = ReadString(result.data, "error");
+        if (code == "captcha_required" || code == "captcha_failed")
+            result.message = "The security check was not accepted. Try again.";
+        return result;
+    }
+    if (result.data.contains("token") && result.data["token"].is_string())
+        m_Token = result.data["token"].get<std::string>();
+    ParseUser(result.data);
     return result;
 }
 
 ApiResult ApiClient::Signup(const std::string& username, const std::string& password,
-                            const std::string& displayName)
+                            const std::string& displayName, int keyEvents)
 {
-    return Request("POST", "/api/v1/auth/signup",
-                   {{"username", username}, {"password", password},
-                    {"displayName", displayName}});
+    ApiResult captcha = AcquireCaptchaToken("signup", keyEvents);
+    if (!captcha.ok)
+        return captcha;
+    nlohmann::json payload = {{"username", username}, {"password", password},
+                              {"displayName", displayName}};
+    if (captcha.data.value("required", false))
+        payload["captchaToken"] = captcha.data.value("token", std::string());
+    const std::vector<std::pair<std::string, std::string>> headers = {{"Origin", m_Origin}};
+    ApiResult result = Request("POST", "/api/v1/auth/web/signup", payload, false, 3000, 5000,
+                               headers);
+    if (!result.ok)
+    {
+        const std::string code = ReadString(result.data, "error");
+        if (code == "captcha_required" || code == "captcha_failed")
+            result.message = "The security check was not accepted. Try again.";
+        return result;
+    }
+    if (result.data.contains("token") && result.data["token"].is_string())
+        m_Token = result.data["token"].get<std::string>();
+    ParseUser(result.data);
+    return result;
 }
 
 ApiResult ApiClient::Logout()

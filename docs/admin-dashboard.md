@@ -27,7 +27,7 @@ an asset returns `admin.html`, so direct links and refreshes work.
 | `/admin/enforcement` | Enforcement overview |
 | `/admin/enforcement/policy` | Token-enforced routes, allowlist, and machine tokens |
 | `/admin/enforcement/actions` | Response Actions list and editor |
-| `/admin/enforcement/setup` | WAF integrations, clearance setup, edge validator, and plan |
+| `/admin/enforcement/setup` | Klyro WAF blocks, clearance setup, edge validator, and rules |
 | `/admin/enforcement/history` | Enforcement change history and restore |
 | `/admin/response-actions` | Forwards to `/admin/enforcement/actions` |
 | `/admin/actors` | Actors list with slices and counts |
@@ -49,8 +49,8 @@ The page uses the same Content Security Policy as the main site.
    The first user account that signs up gets the `admin` role automatically;
    later accounts get the `user` role. An admin can assign another role on
    `/admin/users`.
-3. When Klyro Captcha protection is on, complete the Klyro Captcha widget in
-   the login card first. The card links to `/signup` for a new account.
+3. Complete the Klyro Captcha check in the login card first. It is always
+   required. The card links to `/signup` for a new account.
 4. The page calls `POST /api/v1/auth/web/login` with the captcha token.
 5. An account whose role has no permissions is refused and stays signed out.
 6. On success, the session token is kept in `sessionStorage` for that browser
@@ -301,17 +301,16 @@ goes to Policy, `?tab=activity` to Overview, `?tab=integrations` to Setup, and
 `?tab=approval` to Actions.
 
 - **Overview** sets Monitor or Enforce mode, shows tiles, readiness checks,
-  Cloudflare status, composite signatures, and the decision queue.
+  Klyro WAF status, composite signatures, and the decision queue.
 - **Policy** adds, changes, and deletes token-enforced routes with a minimum
   trust grade, lists unscoped paths, edits the verified crawler allowlist, and
   creates or revokes machine service tokens. New tokens are shown once.
 - **Actions** lists Response Actions, toggles them, deletes them, and opens the
-  editor. The editor disables actions that do not fit the chosen trigger or a
-  missing WAF. The webhook signing secret is shown once after save.
-- **Setup** adds, edits, tests, and removes AWS WAF or Cloudflare integrations,
-  runs the Cloudflare zone check, blocks or removes manual IP addresses, shows
-  clearance token details and edge validator status, and changes the workspace
-  plan.
+  editor. The editor disables actions that do not fit the chosen trigger. The
+  webhook signing secret is shown once after save.
+- **Setup** shows and edits the built-in Klyro WAF: mode, active IP blocks, the
+  Block an address dialog, fingerprint rules, clearance token details, and edge
+  validator status.
 - **History** filters changes by kind and period and restores a stored policy
   snapshot. Restore can be undone from the new history entry.
 
@@ -327,13 +326,13 @@ and API routes.
 ## Captcha
 
 The Captcha page at `/admin/captcha` manages Klyro Captcha. The banner shows
-whether captcha is enabled, the mode, and which browser forms are protected.
-Tiles show verifications, passed and blocked counts, pass rate, average score,
-and redeemed tokens.
+that Klyro Captcha is always on and the current mode. Tiles show verifications,
+passed and blocked counts, pass rate, average score, and redeemed tokens.
 
-- **Settings** saves `enabled`, `mode` (checkbox or invisible), `protectSignup`,
-  `protectLogin`, `siteKey`, `difficulty` (2-6), `minAgeMs` (0-15000), and
-  `threshold` (0.05-0.95) with `PUT /api/v1/admin/captcha`.
+- **Settings** saves `mode` (checkbox or invisible), `siteKey`, `difficulty`
+  (2-6), `minAgeMs` (0-15000), and `threshold` (0.05-0.95) with
+  `PUT /api/v1/admin/captcha`. Login and signup protection is always on and
+  cannot be turned off.
 - **Live preview** renders the widget with the current site key and the
   `preview` action, then shows the score or failure reason.
 - **Setup** lists the endpoints, shows the verify secret with a Copy button,

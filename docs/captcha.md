@@ -18,14 +18,15 @@ The same feature adds account pages to the website:
 - The session is stored in `localStorage` under `klyro_session`.
 - The main page navigation shows **Sign in**, or the display name after sign-in.
 
-Browser forms use `POST /api/v1/auth/web/login` and
-`POST /api/v1/auth/web/signup`. When captcha is enabled and the matching
-protection switch is on, these two routes require a valid token for the
-`login` or `signup` action. The desktop client routes `POST /api/v1/auth/login`
-and `POST /api/v1/auth/signup` are unchanged.
+Browser forms and the desktop client use `POST /api/v1/auth/web/login` and
+`POST /api/v1/auth/web/signup`. Every login and signup route requires a valid
+Klyro Captcha token for the `login` or `signup` action: the two web routes and
+the direct routes `POST /api/v1/auth/login` and `POST /api/v1/auth/signup`.
+This requirement is always on. The admin settings cannot turn it off. A
+request without a token returns `403` with `{"error": "captcha_required"}`.
 
-The admin sign-in card also uses `POST /api/v1/auth/web/login` and shows the
-widget when captcha is enabled. The login card links to `/signup`.
+The admin sign-in card also uses `POST /api/v1/auth/web/login` and always
+shows the Klyro Captcha check. The login card links to `/signup`.
 
 ## Widget
 
@@ -574,8 +575,8 @@ hidden response fields. `GET /api/v1` lists the routes under `captchaCompat`.
 Success responses match the normal login response and include the user fields
 and a session `token`. Web sign-up returns `201`; web login returns `200`.
 
-When protection applies, a missing token returns `403` with
-`{"error": "captcha_required"}`. A bad token returns `403` with
+A missing token returns `403` with `{"error": "captcha_required"}`. A bad
+token returns `403` with
 `{"error": "captcha_failed", "message": "...", "reason": "..."}`. The backend
 checks that the token action equals `login` or `signup`, that the token
 hostname equals the request hostname when both are non-empty (host taken from
@@ -584,10 +585,26 @@ minted for the request address. A valid token is then spent in memory and in
 `captcha_used_tokens`. Reasons include the token verify reasons plus
 `action_mismatch` and `hostname_mismatch`.
 
-The web sign-up route shares the existing sign-up rate limit (5 attempts per
-address per hour). The web login route shares the existing login limit (10
-attempts per minute). Both routes return the same validation errors as the
-desktop routes.
+The sign-up routes share the existing sign-up rate limit (5 attempts per
+address per hour). The login routes share the existing login limit (10
+attempts per minute). All four login and signup routes use the same token
+check and return the same validation errors.
+
+## Desktop client
+
+`ApiClient::Login` and `ApiClient::Signup` in `client/src/Net/ApiClient.cpp`
+read `GET /api/v1/captcha/config`. The server always reports the check as
+required. The client uses
+`GET /api/v1/captcha/challenge?siteKey=<key>&protocolVersions=1`,
+hashes its signals JSON with SHA-256, solves the nonce in
+`client/src/Net/ProofOfWork.cpp`, waits for `minAgeMs`, and posts
+`POST /api/v1/captcha/verify`. It then sends `captchaToken` to
+`POST /api/v1/auth/web/login` or `POST /api/v1/auth/web/signup`. Web sign-up
+returns the session token, so the client does not sign in a second time.
+Requests include `Origin` and a `KlyroClient/<version>` user agent so the token
+host binding and request headers stay consistent. The client also sends the
+number of keys pressed on the sign-in or sign-up form in
+`behavioral.keyEvents`, with no pointer samples.
 
 ## Admin settings
 
@@ -600,17 +617,19 @@ returns up to 200 verdicts.
 
 | Field | Default | Limits |
 |---|---|---|
-| `enabled` | `true` | Boolean |
+| `enabled` | `true` | Always `true`. Login and signup protection is mandatory. |
 | `mode` | `"checkbox"` | `checkbox` or `invisible` |
-| `protectSignup` | `true` | Boolean |
-| `protectLogin` | `true` | Boolean |
+| `protectSignup` | `true` | Always `true`. Signup protection is mandatory. |
+| `protectLogin` | `true` | Always `true`. Login protection is mandatory. |
 | `difficulty` | `4` | Integer 2 through 6 |
 | `minAgeMs` | `1200` | Integer 0 through 15000 |
 | `threshold` | `0.5` | Number 0.05 through 0.95 |
 | `siteKey` | `"klyro-web"` | 3 to 64 lowercase letters, numbers, `-`, `_`, or `.` |
 
-Unknown fields and out-of-range values return `400`. Settings updates are
-audited. Changing the signing secret, `difficulty`, `minAgeMs`, or `threshold`
+Unknown fields and out-of-range values return `400`. `enabled`, `protectSignup`,
+and `protectLogin` are accepted for compatibility, but the server keeps them
+`true` and ignores `false`. Settings updates are audited. Changing the signing
+secret, `difficulty`, `minAgeMs`, or `threshold`
 rebuilds the in-memory engine; existing tokens stay valid because the signing
 secret does not change, and challenges, token claims, rate counters, suspicion
 hits, and fingerprint memory reset.
@@ -669,9 +688,10 @@ detection reasons.
 - `captcha_used_tokens` stores token `jti` values for one hour so a used token
   cannot be replayed, including after a restart.
 - The widget has no CDN or remote asset. It sends no data to another origin.
-- The captcha protects browser password sign-in and sign-up. The desktop client
-  routes and API key routes are not gated by it. Rate limits and bot detection
-  still apply to those routes.
+- Klyro Captcha is mandatory for every login and signup route on the website,
+  in the desktop client, and on the direct `/api/v1/auth/login` and
+  `/api/v1/auth/signup` routes. The admin settings cannot turn it off. API key
+  routes are not gated by it. Rate limits and bot detection still apply.
 - The backend does not terminate TLS itself and passes no native JA3 or JA4
   value to the engine. JA4 can be supplied through `TRUSTED_JA4_HEADERS` when
   the peer is trusted. The engine does not fetch agent directories or call

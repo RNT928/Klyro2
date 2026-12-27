@@ -21,12 +21,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 binary, migrations, web_directory = sys.argv[1:4]
 
 
-def request(base, path, method="GET", body=None, token=None):
-    headers = {"Content-Type": "application/json"}
+def request(base, path, method="GET", body=None, token=None, headers=None):
+    request_headers = {"Content-Type": "application/json"}
     if token:
-        headers["Authorization"] = "Bearer " + token
+        request_headers["Authorization"] = "Bearer " + token
+    if headers:
+        request_headers.update(headers)
     data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+    req = urllib.request.Request(base + path, data=data, headers=request_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=3) as response:
             return response.status, json.loads(response.read())
@@ -451,6 +453,7 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
     shutil.copytree(web_directory, served_web)
     environment = os.environ.copy()
     environment.pop("KLYRO_PORT", None)
+    environment.pop("DEVICE_ID_HMAC_SECRET", None)
     environment["PORT"] = str(port)
     environment["KLYRO_TRUST_FETCH"] = "0"
     environment["EDGE_TELEMETRY_SECRET"] = "smoke-edge-telemetry-secret"
@@ -537,20 +540,40 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         })
         assert status == 200, status
 
-        for username in ("first_player", "second_player"):
+        for index, username in enumerate(("first_player", "second_player")):
+            direct_ip = "203.0.113." + str(50 + index)
             status, payload = request(
                 base, "/api/v1/auth/signup", "POST",
                 {"username": username, "password": "test-password-123"},
+                headers={"X-Real-IP": direct_ip},
+            )
+            assert status == 403 and payload["error"] == "captcha_required", (status, username, payload)
+            signup_token = captcha_token(base, "signup", extra_headers={"X-Real-IP": direct_ip})
+            status, payload = request(
+                base, "/api/v1/auth/signup", "POST",
+                {"username": username, "password": "test-password-123",
+                 "captchaToken": signup_token},
+                headers={"X-Real-IP": direct_ip},
             )
             assert status == 201, (status, username, payload)
 
         tokens = []
         user_ids = []
-        for username, expected_role in (("first_player", "admin"),
-                                        ("second_player", "user")):
+        for index, (username, expected_role) in enumerate((("first_player", "admin"),
+                                                           ("second_player", "user"))):
+            direct_ip = "203.0.113." + str(50 + index)
             status, payload = request(
                 base, "/api/v1/auth/login", "POST",
                 {"username": username, "password": "test-password-123"},
+                headers={"X-Real-IP": direct_ip},
+            )
+            assert status == 403 and payload["error"] == "captcha_required", (status, payload)
+            login_token = captcha_token(base, "login", extra_headers={"X-Real-IP": direct_ip})
+            status, payload = request(
+                base, "/api/v1/auth/login", "POST",
+                {"username": username, "password": "test-password-123",
+                 "captchaToken": login_token},
+                headers={"X-Real-IP": direct_ip},
             )
             assert status == 200 and payload.get("token"), (status, payload)
             assert payload["role"] == expected_role, (username, payload)
@@ -1731,6 +1754,15 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         assert status == 200 and updated_settings["threshold"] == 0.55 and updated_settings["mode"] == "invisible", (status, updated_settings)
         status, restored_settings = request(base, "/api/v1/admin/captcha", "PUT", {"threshold": 0.5, "mode": "checkbox"}, tokens[0])
         assert status == 200 and restored_settings["threshold"] == 0.5 and restored_settings["mode"] == "checkbox", (status, restored_settings)
+        status, locked_settings = request(
+            base, "/api/v1/admin/captcha", "PUT",
+            {"enabled": False, "protectSignup": False, "protectLogin": False}, tokens[0],
+        )
+        assert status == 200 and locked_settings["enabled"] is True, (status, locked_settings)
+        assert locked_settings["protectSignup"] is True and locked_settings["protectLogin"] is True, locked_settings
+        status, locked_config = request(base, "/api/v1/captcha/config")
+        assert status == 200 and locked_config["enabled"] is True, (status, locked_config)
+        assert locked_config["loginEnabled"] is True and locked_config["signupEnabled"] is True, locked_config
 
         # Ported engine: challenge shape, protocol negotiation, and compat alias.
         status, challenge_text, challenge_headers = raw_request(
@@ -1902,6 +1934,21 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         assert web_user["token"], web_user
         status, web_me = request(base, "/api/v1/users/me", token=web_user["token"])
         assert status == 200 and web_me["username"] == "web_player", (status, web_me)
+        direct_ip = "203.0.113.60"
+        status, direct_missing = request(
+            base, "/api/v1/auth/login", "POST",
+            {"username": "web_player", "password": "test-password-123"},
+            headers={"X-Real-IP": direct_ip},
+        )
+        assert status == 403 and direct_missing["error"] == "captcha_required", (status, direct_missing)
+        direct_login_token = captcha_token(base, "login", extra_headers={"X-Real-IP": direct_ip})
+        status, direct_login = request(
+            base, "/api/v1/auth/login", "POST",
+            {"username": "web_player", "password": "test-password-123",
+             "captchaToken": direct_login_token},
+            headers={"X-Real-IP": direct_ip},
+        )
+        assert status == 200 and direct_login["token"], (status, direct_login)
         status, missing_login_captcha = request(base, "/api/v1/auth/web/login", "POST",
                                                 {"username": "web_player", "password": "test-password-123"})
         assert status == 403 and missing_login_captcha["error"] == "captcha_required", (status, missing_login_captcha)
@@ -3021,11 +3068,12 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         assert status == 200, (status, index_payload)
         assert index_payload["enforcement"]["overview"] == "/api/v1/admin/enforcement", index_payload
         assert index_payload["responseActions"]["runs"] == "/api/v1/admin/response-actions/runs", index_payload
-        assert index_payload["wafIntegrations"] == "/api/v1/admin/waf-integrations", index_payload
+        assert index_payload["wafBlocks"] == "/api/v1/admin/waf-blocks", index_payload
+        assert "wafIntegrations" not in index_payload, index_payload
         assert index_payload["actors"] == "/api/v1/admin/actors", index_payload
         for guarded_path in (
             "/api/v1/admin/enforcement", "/api/v1/admin/enforcement/policy",
-            "/api/v1/admin/response-actions", "/api/v1/admin/waf-integrations",
+            "/api/v1/admin/response-actions", "/api/v1/admin/waf-blocks",
             "/api/v1/admin/actors",
         ):
             status, _ = request(base, guarded_path)
@@ -3033,17 +3081,28 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
             status, _ = request(base, guarded_path, token=tokens[1])
             assert status == 403, (guarded_path, status)
 
+        # External WAF integration routes are gone.
+        status, old_waf = request(base, "/api/v1/admin/waf-integrations")
+        assert status == 404, (status, old_waf)
+        status, old_waf = request(base, "/api/v1/admin/waf-integrations", token=tokens[0])
+        assert status == 404, (status, old_waf)
+        status, old_waf = request(base, "/api/v1/admin/waf-integrations", "POST", {"provider": "cloudflare"}, tokens[0])
+        assert status == 404, (status, old_waf)
+
         status, overview = request(base, "/api/v1/admin/enforcement", token=tokens[0])
         assert status == 200, (status, overview)
-        assert overview["mode"] == "monitor" and overview["plan"] == "trial", overview
+        assert overview["mode"] == "monitor", overview
+        assert "plan" not in overview and "integrations" not in overview and "cloudflareStatus" not in overview, overview
         assert overview["organizationId"].startswith("org_"), overview
         assert overview["readiness"] and all("ok" in item for item in overview["readiness"]), overview
-        assert overview["cloudflareStatus"]["rulePushes"] == "local-ledger", overview
+        assert any(item["label"] == "Klyro WAF" for item in overview["readiness"]), overview["readiness"]
+        assert overview["waf"]["name"] == "Klyro WAF" and overview["waf"]["mode"] == "monitor", overview["waf"]
         status, setup = request(base, "/api/v1/admin/enforcement/setup", token=tokens[0])
         assert status == 200 and setup["siteKey"].startswith("org_"), (status, setup)
         assert setup["clearance"]["cookieName"] == "klyro_edge_clearance", setup
         assert setup["clearance"]["attester"]["configured"] is False, setup
-        assert [item["value"] for item in setup["plans"]] == ["free", "trial", "pro"], setup["plans"]
+        assert "plan" not in setup and "plans" not in setup and "cloudflareStatus" not in setup, setup
+        assert setup["waf"]["name"] == "Klyro WAF" and isinstance(setup["waf"]["blocks"], list), setup["waf"]
 
         status, saved = request(base, "/api/v1/admin/enforcement/mode", "PUT", {"mode": "enforce"}, tokens[0])
         assert status == 200 and saved["mode"] == "enforce", (status, saved)
@@ -3052,29 +3111,19 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         status, _ = request(base, "/api/v1/admin/enforcement/mode", "PUT", {"mode": "turbo"}, tokens[0])
         assert status == 400, status
 
-        # Plan gate: enabled actions are refused on Free; disabled drafts are allowed.
-        status, plan_body = request(base, "/api/v1/admin/enforcement/plan", "PUT", {"plan": "free"}, tokens[0])
-        assert status == 200 and plan_body["plan"] == "free", (status, plan_body)
-        status, _ = request(base, "/api/v1/admin/enforcement/plan", "PUT", {"plan": "gold"}, tokens[0])
-        assert status == 400, status
-        status, gate_body = request(base, "/api/v1/admin/response-actions", "POST", {
-            "name": "Free plan probe", "trigger": "any_detection", "enabled": True,
+        # Plans are removed: the old plan route is gone and enabled actions save without a plan.
+        status, _ = request(base, "/api/v1/admin/enforcement/plan", "PUT", {"plan": "free"}, tokens[0])
+        assert status == 404, status
+        status, plan_probe = request(base, "/api/v1/admin/response-actions", "POST", {
+            "name": "Enabled plan probe", "trigger": "any_detection", "enabled": True,
             "actions": {"webhook": "http://127.0.0.1:9/hook"},
         }, tokens[0])
-        assert status == 402 and gate_body["error"] == "upgrade_required", (status, gate_body)
-        status, free_draft = request(base, "/api/v1/admin/response-actions", "POST", {
-            "name": "Free plan draft", "trigger": "any_detection", "enabled": False,
-            "actions": {"webhook": "http://127.0.0.1:9/hook"},
-        }, tokens[0])
-        assert status == 201 and free_draft["enabled"] is False, (status, free_draft)
-        status, _ = request(base, "/api/v1/admin/response-actions/" + str(free_draft["id"]), "DELETE", token=tokens[0])
+        assert status == 201 and plan_probe["enabled"] is True and "plan" not in plan_probe, (status, plan_probe)
+        status, _ = request(base, "/api/v1/admin/response-actions/" + str(plan_probe["id"]), "DELETE", token=tokens[0])
         assert status == 200, status
-        status, plan_body = request(base, "/api/v1/admin/enforcement/plan", "PUT", {"plan": "trial"}, tokens[0])
-        assert status == 200 and plan_body["plan"] == "trial", (status, plan_body)
 
         # Action validation.
         for invalid_action in (
-            {"name": "No WAF block", "trigger": "confirmed_rotating_actor", "enabled": True, "actions": {"block_actor": True}},
             {"name": "Block actor wrong trigger", "trigger": "high_risk_detection", "enabled": True, "actions": {"block_actor": True}},
             {"name": "Email wrong trigger", "trigger": "any_detection", "enabled": True, "actions": {"email": "ops@example.com"}},
             {"name": "Bad email", "trigger": "confirmed_rotating_actor", "enabled": True, "actions": {"email": "not-an-email"}},
@@ -3085,59 +3134,39 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         ):
             status, _ = request(base, "/api/v1/admin/response-actions", "POST", invalid_action, tokens[0])
             assert status == 400, (invalid_action["name"], status)
+        # Block actions are built in: no WAF integration is needed to save them.
+        status, builtin_action = request(base, "/api/v1/admin/response-actions", "POST", {
+            "name": "Built-in WAF probe", "trigger": "confirmed_rotating_actor", "enabled": True,
+            "actions": {"block_actor": True, "block_ip": True},
+        }, tokens[0])
+        assert status == 201 and builtin_action["actions"]["block_actor"] is True and builtin_action["actions"]["block_ip"] is True, (status, builtin_action)
+        status, _ = request(base, "/api/v1/admin/response-actions/" + str(builtin_action["id"]), "DELETE", token=tokens[0])
+        assert status == 200, status
 
-        # WAF integrations, tests, zone checks, and manual IP blocks.
-        status, cf = request(base, "/api/v1/admin/waf-integrations", "POST", {
-            "provider": "cloudflare", "name": "Smoke Cloudflare", "target": "smoke.example.com",
-            "zone_id": "zone-smoke", "account_id": "acct-smoke", "action": "block",
-            "ip_block_duration_hours": 24, "bot_management": False,
-        }, tokens[0])
-        assert status == 201 and cf["providerLabel"] == "Cloudflare", (status, cf)
-        assert cf["testStatus"] == "untested" and cf["ipBlockDurationHours"] == 24, cf
-        status, aws = request(base, "/api/v1/admin/waf-integrations", "POST", {
-            "provider": "aws_waf", "name": "Smoke AWS WAF",
-            "target": "arn:aws:wafv2:us-east-1:1:regional/webacl/smoke/1",
-            "region": "us-east-1", "scope": "REGIONAL", "action": "count",
-            "ip_block_duration_hours": 48,
-        }, tokens[0])
-        assert status == 201 and aws["providerLabel"] == "AWS WAF" and aws["action"] == "count", (status, aws)
-        for bad_waf in (
-            {"provider": "sucuri", "name": "Bad", "target": "x"},
-            {"provider": "aws_waf", "name": "Bad duration", "target": "x", "region": "us-east-1", "ip_block_duration_hours": 0},
-            {"provider": "cloudflare", "name": "Bad zone", "target": ""},
-        ):
-            status, _ = request(base, "/api/v1/admin/waf-integrations", "POST", bad_waf, tokens[0])
-            assert status == 400, (bad_waf, status)
-        status, tested = request(base, "/api/v1/admin/waf-integrations/" + str(cf["id"]) + "/test", "POST", {}, tokens[0])
-        assert status == 200 and tested["test"]["ok"] is True and tested["testStatus"] == "passed", (status, tested)
-        status, _ = request(base, "/api/v1/admin/waf-integrations/" + str(aws["id"]) + "/zone-check", "POST", {}, tokens[0])
-        assert status == 400, status
-        status, zone = request(base, "/api/v1/admin/waf-integrations/" + str(cf["id"]) + "/zone-check", "POST", {}, tokens[0])
-        assert status == 200, (status, zone)
-        assert zone["checks"]["authenticates"]["ok"] is True, zone
-        assert zone["checks"]["ja4Field"]["ok"] is False, zone
-        assert "Bot Management" in zone["checks"]["ja4Field"]["detail"], zone
-        assert zone["checks"]["plainRule"]["ok"] is True, zone
-        assert zone["supported"]["blockActor"] is False, zone
-        status, block = request(base, "/api/v1/admin/waf-integrations/" + str(cf["id"]) + "/blocks", "POST",
-                                {"address": "203.0.113.7", "duration_hours": 1, "reason": "smoke"}, tokens[0])
-        assert status == 201 and block["address"] == "203.0.113.7" and block["active"] is True, (status, block)
-        assert block["expiresAt"] > block["createdAt"], block
+        # Klyro WAF manual IP blocks apply in Monitor mode and block real requests.
+        status, block = request(base, "/api/v1/admin/waf-blocks", "POST",
+                                {"address": "198.51.100.77", "duration_hours": 1, "reason": "smoke"}, tokens[0])
+        assert status == 201 and block["address"] == "198.51.100.77" and block["active"] is True, (status, block)
+        assert block["expiresAt"] > block["createdAt"] and "integrationId" not in block, block
         for bad_block in (
             {"address": "not-an-ip", "duration_hours": 1},
-            {"address": "203.0.113.8", "duration_hours": 0},
-            {"address": "203.0.113.8", "duration_hours": 9000},
+            {"address": "198.51.100.78", "duration_hours": 0},
+            {"address": "198.51.100.78", "duration_hours": 9000},
         ):
-            status, _ = request(base, "/api/v1/admin/waf-integrations/" + str(cf["id"]) + "/blocks", "POST", bad_block, tokens[0])
+            status, _ = request(base, "/api/v1/admin/waf-blocks", "POST", bad_block, tokens[0])
             assert status == 400, (bad_block, status)
-        status, blocks = request(base, "/api/v1/admin/waf-integrations/" + str(cf["id"]) + "/blocks", token=tokens[0])
+        status, blocks = request(base, "/api/v1/admin/waf-blocks", token=tokens[0])
         assert status == 200 and any(item["id"] == block["id"] for item in blocks["blocks"]), (status, blocks)
-        status, all_blocks = request(base, "/api/v1/admin/waf-blocks", token=tokens[0])
-        assert status == 200 and any(item["id"] == block["id"] for item in all_blocks["blocks"]), (status, all_blocks)
+        status, blocked = request(base, "/api/v1", headers={"X-Real-IP": "198.51.100.77", "User-Agent": "WafSmoke/1.0"})
+        assert status == 403 and blocked["code"] == "waf_blocked" and blocked["reason"] == "ip_block", (status, blocked)
+        status, allowed = request(base, "/api/v1", headers={"X-Real-IP": "198.51.100.76", "User-Agent": "WafSmoke/1.0"})
+        assert status == 200, (status, allowed)
+        status, setup = request(base, "/api/v1/admin/enforcement/setup", token=tokens[0])
+        assert status == 200 and any(item["id"] == block["id"] for item in setup["waf"]["blocks"]), setup["waf"]
         status, removed = request(base, "/api/v1/admin/waf-blocks/" + str(block["id"]), "DELETE", token=tokens[0])
         assert status == 200 and removed["deleted"] is True, (status, removed)
-        status, blocks = request(base, "/api/v1/admin/waf-integrations/" + str(cf["id"]) + "/blocks", token=tokens[0])
-        assert status == 200 and all(item["id"] != block["id"] for item in blocks["blocks"]), blocks
+        status, unblocked = request(base, "/api/v1", headers={"X-Real-IP": "198.51.100.77", "User-Agent": "WafSmoke/1.0"})
+        assert status == 200, (status, unblocked)
 
         webhook_events = []
         webhook_lock = threading.Lock()
@@ -3202,7 +3231,8 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         high_secret = high_action["webhook_secret"]
         assert high_secret, high_action
         status, listed = request(base, "/api/v1/admin/response-actions", token=tokens[0])
-        assert status == 200 and listed["plan"] == "trial" and listed["wafConnected"] is True, (status, listed)
+        assert status == 200 and listed["total"] >= 2, (status, listed)
+        assert "plan" not in listed and "wafConnected" not in listed and "connectedWafCount" not in listed, listed
         assert listed["total"] >= 2, listed
         assert all("webhook_secret" not in item for item in listed["actions"]), listed["actions"]
         status, toggled = request(base, "/api/v1/admin/response-actions/" + str(high_action["id"]), "PATCH", {"enabled": False}, tokens[0])
@@ -3288,8 +3318,10 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
 
         rotating_runs = wait_for(rotating_runs_ready, message="rotating actor action runs")
         assert rotating_runs["block_actor"]["outcome"] == "withheld", rotating_runs["block_actor"]
-        assert "calibrated" in rotating_runs["block_actor"]["detail"], rotating_runs["block_actor"]
+        assert "Monitor mode" in rotating_runs["block_actor"]["detail"], rotating_runs["block_actor"]
+        assert "calibrated" not in rotating_runs["block_actor"]["detail"], rotating_runs["block_actor"]
         assert rotating_runs["block_ip"]["outcome"] == "withheld", rotating_runs["block_ip"]
+        assert "Monitor mode" in rotating_runs["block_ip"]["detail"], rotating_runs["block_ip"]
         assert "smoke-rot-ip-" in rotating_runs["block_ip"]["detail"], rotating_runs["block_ip"]
         assert rotating_runs["email"]["outcome"] == "recorded", rotating_runs["email"]
         assert "outbox" in rotating_runs["email"]["detail"], rotating_runs["email"]
@@ -3326,9 +3358,12 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
 
         body, rule = wait_for(composite_rule, message="monitor composite rule")
         assert body["mode"] == "monitor", body["mode"]
-        assert rule["status"] == "would_enforce" and rule["integrationId"] == cf["id"], rule
+        assert rule["status"] == "would_enforce" and "integrationId" not in rule, rule
         assert rule["ja4"] == "ja4_smoke_rot" and rule["signature"] == "ja4_smoke_rot and 198.51.100.0/24", rule
-        assert all(item["integrationId"] == cf["id"] for item in body["rules"]), body["rules"]
+        assert all("integrationId" not in item for item in body["rules"]), body["rules"]
+        assert body["waf"]["name"] == "Klyro WAF" and body["waf"]["mode"] == "monitor", body["waf"]
+        status, monitor_actor_req = request(base, "/api/v1", headers={"X-Real-IP": "198.51.100.99", "User-Agent": "RotatingScraper/1.0"})
+        assert status == 200, (status, monitor_actor_req)
 
         status, saved = request(base, "/api/v1/admin/enforcement/mode", "PUT", {"mode": "enforce"}, tokens[0])
         assert status == 200 and saved["mode"] == "enforce", (status, saved)
@@ -3337,16 +3372,10 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
             if result and result[1]["status"] == wanted:
                 return result
             return None
-        body, rule = wait_for(lambda: rule_with_status("withheld"), message="withheld composite rule in enforce mode")
-        assert "Bot Management" in rule["reason"], rule
-
-        status, updated_cf = request(base, "/api/v1/admin/waf-integrations/" + str(cf["id"]), "PUT", {
-            "provider": "cloudflare", "name": "Smoke Cloudflare", "target": "smoke.example.com",
-            "zone_id": "zone-smoke", "account_id": "acct-smoke", "action": "block",
-            "ip_block_duration_hours": 24, "bot_management": True,
-        }, tokens[0])
-        assert status == 200 and updated_cf["botManagement"] is True, (status, updated_cf)
-        body, rule = wait_for(lambda: rule_with_status("active"), message="active composite rule")
+        body, rule = wait_for(lambda: rule_with_status("active"), message="active composite rule in enforce mode")
+        assert body["waf"]["mode"] == "enforce" and body["waf"]["activeRules"] >= 1, body["waf"]
+        status, actor_blocked = request(base, "/api/v1", headers={"X-Real-IP": "198.51.100.99", "User-Agent": "RotatingScraper/1.0"})
+        assert status == 403 and actor_blocked["code"] == "waf_blocked" and actor_blocked["reason"] == "actor_rule", (status, actor_blocked)
         assert body["counts"]["armedActors"] >= 1 and body["counts"]["activeRules"] >= 1, body["counts"]
         status, armed_actors = request(base, "/api/v1/admin/actors?slice=armed&limit=200", token=tokens[0])
         assert status == 200 and any(item["id"] == actor_id and item["armed"] is True for item in armed_actors["actors"]), (status, armed_actors)
@@ -3369,7 +3398,8 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         high_webhook_run, high_block_run = wait_for(high_risk_runs_ready, message="high risk detection runs")
         assert high_webhook_run["targetId"].startswith("edge:") and high_webhook_run["detectionSource"] == "edge", high_webhook_run
         assert high_webhook_run["ip"] == "smoke-highrisk-ip" and high_webhook_run["ja4"] == "ja4_smoke_high", high_webhook_run
-        assert high_block_run["outcome"] == "withheld" and "calibrated" in high_block_run["detail"], high_block_run
+        assert high_block_run["outcome"] == "withheld" and "Monitor mode" in high_block_run["detail"], high_block_run
+        assert "calibrated" not in high_block_run["detail"], high_block_run
         detection_event = wait_for(
             lambda: next((event for event in received_events("/detection")
                           if event["json"].get("detection_id") == high_webhook_run["targetId"]), None),
@@ -3385,6 +3415,38 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         assert headers["x-klyro-event"] == "detection", headers
         expected_signature = "sha256=" + hmac.new(high_secret.encode(), detection_event["raw"], hashlib.sha256).hexdigest()
         assert headers["x-klyro-signature"] == expected_signature, headers
+
+        # Automatic block_ip in Enforce mode adds the real keyed IP hash to Klyro WAF.
+        auto_ip = "198.51.100.88"
+        auto_hash = hashlib.sha256(("klyro-edge-ip:" + auto_ip).encode()).hexdigest()
+        with sqlite3.connect(os.path.join(data_dir, "test.sqlite")) as admin_db:
+            admin_db.execute(
+                "INSERT INTO edge_requests(ip_hash, method, page_path, user_agent, agent, flags, "
+                "score, verdict, action, mode, created_at, updated_at, handshake, network_group) "
+                "VALUES(?, 'GET', '/auto-waf-smoke', 'AutoWafScanner/1.0', '', '[]', 97, 'bot', "
+                "'block', 'enforce', ?, ?, 'ja4_smoke_auto', '198.51.100.0/24')",
+                (auto_hash, now_iso, now_iso),
+            )
+            admin_db.commit()
+
+        def auto_block_present():
+            status, body = request(base, "/api/v1/admin/waf-blocks", token=tokens[0])
+            if status != 200:
+                return None
+            return next((item for item in body["blocks"]
+                         if item["address"] == auto_hash and item["active"]), None)
+
+        auto_block = wait_for(auto_block_present, message="automatic Klyro WAF block")
+        assert auto_block["expiresAt"] > auto_block["createdAt"], auto_block
+        status, applied_runs = request(base, "/api/v1/admin/response-actions/runs?outcome=applied", token=tokens[0])
+        assert status == 200, (status, applied_runs)
+        assert any(run["actionId"] == high_action["id"] and run["actionType"] == "block_ip"
+                   and run["outcome"] == "applied" and auto_hash in run["detail"]
+                   for run in applied_runs["runs"]), applied_runs["runs"][:5]
+        status, blocked_auto = request(base, "/api/v1", headers={"X-Real-IP": auto_ip, "User-Agent": "AutoWafSmoke/1.0"})
+        assert status == 403 and blocked_auto["reason"] == "ip_block", (status, blocked_auto)
+        status, overview = request(base, "/api/v1/admin/enforcement", token=tokens[0])
+        assert status == 200 and overview["counts"]["activeBlocks"] >= 1 and overview["loop"]["applied"] >= 1, overview
         time.sleep(1.5)
         status, runs_body = request(base, "/api/v1/admin/response-actions/runs?limit=200", token=tokens[0])
         assert status == 200, (status, runs_body)
@@ -3456,6 +3518,7 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         # History, restore, and undo.
         status, history = request(base, "/api/v1/admin/enforcement/history?kind=all&period=30d", token=tokens[0])
         assert status == 200 and history["totalAll"] > 0 and history["items"], (status, history)
+        assert all(item["kind"] != "plan" for item in history["items"]), history["items"]
         status, mode_history = request(base, "/api/v1/admin/enforcement/history?kind=mode&period=7d", token=tokens[0])
         assert status == 200 and mode_history["items"], (status, mode_history)
         assert all(item["kind"] == "mode" for item in mode_history["items"]), mode_history["items"]
@@ -3483,6 +3546,8 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         status, _ = request(base, "/api/v1/admin/enforcement/history/999999/restore", "POST", {}, tokens[0])
         assert status == 404, status
         status, _ = request(base, "/api/v1/admin/enforcement/history?kind=bogus", token=tokens[0])
+        assert status == 400, status
+        status, _ = request(base, "/api/v1/admin/enforcement/history?kind=plan", token=tokens[0])
         assert status == 400, status
         status, _ = request(base, "/api/v1/admin/enforcement/history?period=eternity", token=tokens[0])
         assert status == 400, status

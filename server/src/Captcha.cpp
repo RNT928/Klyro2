@@ -211,10 +211,12 @@ Settings LoadSettings(Database& db)
         settings.verifySecret = Port::Sha256Hex("klyro-captcha-fallback-verify");
         return settings;
     }
-    settings.enabled = row.value("enabled", 1) != 0;
+    // Klyro Captcha is mandatory for every login and signup route. Ignore
+    // stored disabled flags from older rows.
+    settings.enabled = true;
     settings.mode = row.value("mode", std::string("checkbox")) == "invisible" ? "invisible" : "checkbox";
-    settings.protectSignup = row.value("protect_signup", 1) != 0;
-    settings.protectLogin = row.value("protect_login", 1) != 0;
+    settings.protectSignup = true;
+    settings.protectLogin = true;
     settings.difficulty = std::clamp(static_cast<int>(row.value("difficulty", 4LL)), 2, 6);
     settings.minAgeMs = std::clamp(static_cast<int>(row.value("min_age_ms", 1200LL)), 0, 15000);
     settings.threshold = std::clamp(row.value("threshold", 0.5), 0.05, 0.95);
@@ -820,10 +822,14 @@ ApiResult GetSettings(Database& db)
         {"verifySecret", settings.verifySecret},
         {"tokenTtlSeconds", kTokenTtlSeconds},
         {"protectedRoutes", Json::array({
+            {{"method", "POST"}, {"path", "/api/v1/auth/signup"}, {"action", "signup"},
+             {"enabled", true}},
             {{"method", "POST"}, {"path", "/api/v1/auth/web/signup"}, {"action", "signup"},
-             {"enabled", settings.enabled && settings.protectSignup}},
+             {"enabled", true}},
+            {{"method", "POST"}, {"path", "/api/v1/auth/login"}, {"action", "login"},
+             {"enabled", true}},
             {{"method", "POST"}, {"path", "/api/v1/auth/web/login"}, {"action", "login"},
-             {"enabled", settings.enabled && settings.protectLogin}},
+             {"enabled", true}},
         })},
     };
     const Json verdicts = ListVerdicts(db, 25).body.value("items", Json::array());
@@ -859,23 +865,25 @@ ApiResult UpdateSettings(Database& db, const Json& body)
             return {400, {{"error", "Unknown field: " + it.key()}}};
     }
     Settings settings = LoadSettings(db);
+    // Login and signup protection is always on. Accept the legacy fields and
+    // keep them true so older admin clients do not break.
     if (body.contains("enabled"))
     {
         if (!body["enabled"].is_boolean())
             return {400, {{"error", "enabled must be a boolean"}}};
-        settings.enabled = body["enabled"].get<bool>();
+        settings.enabled = true;
     }
     if (body.contains("protectSignup"))
     {
         if (!body["protectSignup"].is_boolean())
             return {400, {{"error", "protectSignup must be a boolean"}}};
-        settings.protectSignup = body["protectSignup"].get<bool>();
+        settings.protectSignup = true;
     }
     if (body.contains("protectLogin"))
     {
         if (!body["protectLogin"].is_boolean())
             return {400, {{"error", "protectLogin must be a boolean"}}};
-        settings.protectLogin = body["protectLogin"].get<bool>();
+        settings.protectLogin = true;
     }
     if (body.contains("mode"))
     {
@@ -981,13 +989,7 @@ WebAuthCheck CheckWebAuth(Database& db, Runtime& runtime, const std::string& act
                           const std::string& ip)
 {
     WebAuthCheck result;
-    const Settings settings = LoadSettings(db);
-    const bool required =
-        settings.enabled &&
-        ((action == "signup" && settings.protectSignup) ||
-         (action == "login" && settings.protectLogin));
-    if (!required)
-        return result;
+    // Every login and signup route requires a valid proof-of-work token.
     if (token.empty())
     {
         result.ok = false;
