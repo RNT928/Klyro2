@@ -21,12 +21,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 binary, migrations, web_directory = sys.argv[1:4]
 
 
-def request(base, path, method="GET", body=None, token=None):
-    headers = {"Content-Type": "application/json"}
+def request(base, path, method="GET", body=None, token=None, headers=None):
+    request_headers = {"Content-Type": "application/json"}
     if token:
-        headers["Authorization"] = "Bearer " + token
+        request_headers["Authorization"] = "Bearer " + token
+    if headers:
+        request_headers.update(headers)
     data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+    req = urllib.request.Request(base + path, data=data, headers=request_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=3) as response:
             return response.status, json.loads(response.read())
@@ -537,20 +539,40 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         })
         assert status == 200, status
 
-        for username in ("first_player", "second_player"):
+        for index, username in enumerate(("first_player", "second_player")):
+            direct_ip = "203.0.113." + str(50 + index)
             status, payload = request(
                 base, "/api/v1/auth/signup", "POST",
                 {"username": username, "password": "test-password-123"},
+                headers={"X-Real-IP": direct_ip},
+            )
+            assert status == 403 and payload["error"] == "captcha_required", (status, username, payload)
+            signup_token = captcha_token(base, "signup", extra_headers={"X-Real-IP": direct_ip})
+            status, payload = request(
+                base, "/api/v1/auth/signup", "POST",
+                {"username": username, "password": "test-password-123",
+                 "captchaToken": signup_token},
+                headers={"X-Real-IP": direct_ip},
             )
             assert status == 201, (status, username, payload)
 
         tokens = []
         user_ids = []
-        for username, expected_role in (("first_player", "admin"),
-                                        ("second_player", "user")):
+        for index, (username, expected_role) in enumerate((("first_player", "admin"),
+                                                           ("second_player", "user"))):
+            direct_ip = "203.0.113." + str(50 + index)
             status, payload = request(
                 base, "/api/v1/auth/login", "POST",
                 {"username": username, "password": "test-password-123"},
+                headers={"X-Real-IP": direct_ip},
+            )
+            assert status == 403 and payload["error"] == "captcha_required", (status, payload)
+            login_token = captcha_token(base, "login", extra_headers={"X-Real-IP": direct_ip})
+            status, payload = request(
+                base, "/api/v1/auth/login", "POST",
+                {"username": username, "password": "test-password-123",
+                 "captchaToken": login_token},
+                headers={"X-Real-IP": direct_ip},
             )
             assert status == 200 and payload.get("token"), (status, payload)
             assert payload["role"] == expected_role, (username, payload)
@@ -1731,6 +1753,15 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         assert status == 200 and updated_settings["threshold"] == 0.55 and updated_settings["mode"] == "invisible", (status, updated_settings)
         status, restored_settings = request(base, "/api/v1/admin/captcha", "PUT", {"threshold": 0.5, "mode": "checkbox"}, tokens[0])
         assert status == 200 and restored_settings["threshold"] == 0.5 and restored_settings["mode"] == "checkbox", (status, restored_settings)
+        status, locked_settings = request(
+            base, "/api/v1/admin/captcha", "PUT",
+            {"enabled": False, "protectSignup": False, "protectLogin": False}, tokens[0],
+        )
+        assert status == 200 and locked_settings["enabled"] is True, (status, locked_settings)
+        assert locked_settings["protectSignup"] is True and locked_settings["protectLogin"] is True, locked_settings
+        status, locked_config = request(base, "/api/v1/captcha/config")
+        assert status == 200 and locked_config["enabled"] is True, (status, locked_config)
+        assert locked_config["loginEnabled"] is True and locked_config["signupEnabled"] is True, locked_config
 
         # Ported engine: challenge shape, protocol negotiation, and compat alias.
         status, challenge_text, challenge_headers = raw_request(
@@ -1902,6 +1933,21 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         assert web_user["token"], web_user
         status, web_me = request(base, "/api/v1/users/me", token=web_user["token"])
         assert status == 200 and web_me["username"] == "web_player", (status, web_me)
+        direct_ip = "203.0.113.60"
+        status, direct_missing = request(
+            base, "/api/v1/auth/login", "POST",
+            {"username": "web_player", "password": "test-password-123"},
+            headers={"X-Real-IP": direct_ip},
+        )
+        assert status == 403 and direct_missing["error"] == "captcha_required", (status, direct_missing)
+        direct_login_token = captcha_token(base, "login", extra_headers={"X-Real-IP": direct_ip})
+        status, direct_login = request(
+            base, "/api/v1/auth/login", "POST",
+            {"username": "web_player", "password": "test-password-123",
+             "captchaToken": direct_login_token},
+            headers={"X-Real-IP": direct_ip},
+        )
+        assert status == 200 and direct_login["token"], (status, direct_login)
         status, missing_login_captcha = request(base, "/api/v1/auth/web/login", "POST",
                                                 {"username": "web_player", "password": "test-password-123"})
         assert status == 403 and missing_login_captcha["error"] == "captcha_required", (status, missing_login_captcha)

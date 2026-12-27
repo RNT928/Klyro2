@@ -3810,7 +3810,7 @@
 
     view.innerHTML = pageHead("Captcha", "Protect sign in and sign up with proof of work, browser signals, and single-use tokens.",
       `<button type="button" class="btn btn-ghost" id="captcha-refresh">Refresh</button>`) + `
-      ${bannerHtml(`<strong>${data.enabled ? "Captcha is enabled" : "Captcha is disabled"}</strong> · Mode: <strong>${esc(data.mode)}</strong> · Sign up protected: <strong>${data.protectSignup ? "yes" : "no"}</strong> · Sign in protected: <strong>${data.protectLogin ? "yes" : "no"}</strong>`, data.enabled ? "info" : "warn")}
+      ${bannerHtml(`<strong>Klyro Captcha is always on</strong> · Every login and signup route requires proof of work · Mode: <strong>${esc(data.mode)}</strong>`, "info")}
       <div class="tiles">
         ${tile("Verifications", fmtNumber(stats.total), fmtNumber((stats.last24h && stats.last24h.total) || 0) + " in the last 24h")}
         ${tile("Passed", fmtNumber(stats.passed), "Issued a single-use token")}
@@ -3821,13 +3821,8 @@
       <div class="two-col">
         <section class="card" aria-labelledby="captcha-settings-title">
           <h2 id="captcha-settings-title">Settings</h2>
-          <p class="card-sub">The browser sign in and sign up pages use these settings. Desktop app sign in and API keys are not changed.</p>
+          <p class="card-sub">Every login and signup route requires Klyro Captcha: the website, the desktop app, and the auth API routes. These settings control how the check runs.</p>
           <form id="captcha-settings-form" novalidate>
-            <div class="check-list" style="margin-bottom:12px">
-              <label class="check"><input type="checkbox" name="enabled" ${data.enabled ? "checked" : ""}> <span>Enable captcha for browser sign in and sign up</span></label>
-              <label class="check"><input type="checkbox" name="protectSignup" ${data.protectSignup ? "checked" : ""}> <span>Protect sign up</span></label>
-              <label class="check"><input type="checkbox" name="protectLogin" ${data.protectLogin ? "checked" : ""}> <span>Protect sign in</span></label>
-            </div>
             <div class="field-row">
               <div class="field"><label for="captcha-mode">Mode</label><select id="captcha-mode" name="mode">${options(modeOptions, data.mode)}</select><span class="hint">Invisible runs the check when the form submits.</span></div>
               <div class="field"><label for="captcha-site-key">Site key</label><input id="captcha-site-key" name="siteKey" type="text" maxlength="64" value="${esc(data.siteKey)}" required></div>
@@ -3878,7 +3873,7 @@
         </div>
         <p class="field-label" style="margin:14px 0 6px">Verify a token on your server</p>
         <pre class="code">${esc(verifyCode)}</pre>
-        <p class="form-note" style="margin-top:12px">Browser sign in and sign up call <code>POST /api/v1/auth/web/login</code> and <code>POST /api/v1/auth/web/signup</code>. They require a token for the matching action when protection is on.</p>
+        <p class="form-note" style="margin-top:12px">All login and signup routes require a token for the matching action, including <code>POST /api/v1/auth/web/login</code>, <code>POST /api/v1/auth/web/signup</code>, <code>POST /api/v1/auth/login</code>, and <code>POST /api/v1/auth/signup</code>.</p>
       </section>
       <section class="card" aria-labelledby="captcha-actions-title">
         <h2 id="captcha-actions-title">Actions</h2>
@@ -3902,9 +3897,6 @@
       const submit = $("#captcha-save", view);
       errorBox.hidden = true;
       const payload = {
-        enabled: Boolean(form.enabled.checked),
-        protectSignup: Boolean(form.protectSignup.checked),
-        protectLogin: Boolean(form.protectLogin.checked),
         mode: form.mode.value,
         siteKey: form.siteKey.value.trim(),
         difficulty: Number(form.difficulty.value),

@@ -516,23 +516,25 @@ The website has browser account pages at `/login` and `/signup`. They sign in
 and sign up through `POST /api/v1/auth/web/login` and
 `POST /api/v1/auth/web/signup`, keep the user session in local storage, show
 the signed-in account with a sign-out button, and link to `/admin` when the
-account has admin access. When Klyro Captcha is enabled, those pages and the admin sign-in card
-show a Klyro Captcha check. The engine is a C++20 port of a full proof-of-work
-and browser-signal design. It issues a signed challenge whose cost adapts to
-suspicion, IP type, and request rate; collects browser signals; scores 11
-weighted categories with noisy-OR aggregation and dispositive and corroboration
-floors; and returns a single-use v2 token bound to the site key, host, action,
-cdata, and keyed IP hash. Admins configure Klyro Captcha in `/admin/captcha`
-and through `GET/PUT /api/v1/admin/captcha`. Tokens are verified with
-`POST /api/v1/captcha/token/verify` (verify secret required) and
-`POST /api/v1/captcha/siteverify`. Drop-in routes (`/api/pow/challenge`,
-`/api/verify`, `/api/score`, `/api/token/verify`, `/siteverify`,
-`/turnstile/v0/siteverify`, `/recaptcha/api/siteverify`) and widget script
-aliases share the same handlers and widget. The desktop sign-in endpoints are
-not gated. The captcha stores keyed IP hashes and verdict summaries, not raw
-addresses or form values. See [Klyro Captcha](docs/captcha.md) for the widget
-API, endpoints, scoring categories, compatibility routes, environment
-variables, and limits.
+account has admin access. The desktop client signs in and signs up through the
+same two routes after it solves the Klyro Captcha proof of work in native code.
+Every login and signup route requires a Klyro Captcha proof-of-work token,
+including the direct `/api/v1/auth/login` and `/api/v1/auth/signup` routes and
+the admin sign-in card. This requirement is always on. The engine is a C++20
+port of a full proof-of-work and browser-signal design. It issues a signed
+challenge whose cost adapts to suspicion, IP type, and request rate; collects
+browser signals; scores 11 weighted categories with noisy-OR aggregation and
+dispositive and corroboration floors; and returns a single-use v2 token bound
+to the site key, host, action, cdata, and keyed IP hash. Admins configure
+Klyro Captcha in `/admin/captcha` and through `GET/PUT /api/v1/admin/captcha`.
+Tokens are verified with `POST /api/v1/captcha/token/verify` (verify secret
+required) and `POST /api/v1/captcha/siteverify`. Drop-in routes
+(`/api/pow/challenge`, `/api/verify`, `/api/score`, `/api/token/verify`,
+`/siteverify`, `/turnstile/v0/siteverify`, `/recaptcha/api/siteverify`) and
+widget script aliases share the same handlers and widget. The captcha stores
+keyed IP hashes and verdict summaries, not raw addresses or form values. See
+[Klyro Captcha](docs/captcha.md) for the widget API, endpoints, scoring
+categories, compatibility routes, environment variables, and limits.
 
 The edge sensor runs inside the backend before normal routing on every website
 request, except `/api/*`, `/health`, and the excluded static prefixes. It flags
