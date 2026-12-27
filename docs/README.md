@@ -11,7 +11,7 @@ Klyro backend and admin console; they do not describe WebDecoy code or services.
   plugin flags, vision and form analysis, named agents, LLM referrals, likely
   referral estimates, traffic comparison, and AI report APIs.
 - [Response actions and enforcement](response-actions.md): triggers, actions,
-  safety defaults, webhook payloads and signatures, WAF integrations, actors,
+  safety defaults, webhook payloads and signatures, Klyro WAF, actors,
   clearance policy, history restore, and API routes.
 - [Klyro Captcha and browser accounts](captcha.md): `/login` and `/signup`
   pages, the `KlyroCaptcha` widget, adaptive proof of work, 11-category signal

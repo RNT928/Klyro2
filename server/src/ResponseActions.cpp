@@ -44,7 +44,6 @@ struct State
 {
     std::string organizationId;
     std::string mode = "monitor";
-    std::string plan = "trial";
     std::string updatedAt;
 };
 
@@ -267,23 +266,20 @@ bool PrefixMatch(const std::string& prefix, const std::string& path)
 State LoadState(Database& db)
 {
     db.Execute(
-        "INSERT OR IGNORE INTO enforcement_state(id, organization_id, mode, plan, updated_at) "
-        "VALUES(1, 'org_' || lower(hex(randomblob(16))), 'monitor', 'trial', ?)",
+        "INSERT OR IGNORE INTO enforcement_state(id, organization_id, mode, updated_at) "
+        "VALUES(1, 'org_' || lower(hex(randomblob(16))), 'monitor', ?)",
         NowIso());
     const Json row = db.One(
-        "SELECT organization_id, mode, plan, updated_at FROM enforcement_state WHERE id = 1");
+        "SELECT organization_id, mode, updated_at FROM enforcement_state WHERE id = 1");
     State state;
     if (row.is_object())
     {
         state.organizationId = StrField(row, "organization_id");
         state.mode = StrField(row, "mode");
-        state.plan = StrField(row, "plan");
         state.updatedAt = StrField(row, "updated_at");
     }
     if (state.mode.empty())
         state.mode = "monitor";
-    if (state.plan.empty())
-        state.plan = "trial";
     return state;
 }
 
@@ -718,15 +714,8 @@ bool ApplyActionBody(const Json& body, ActionInput& in, std::string& error)
     return true;
 }
 
-bool HasWafIntegration(Database& db)
+bool ValidateAction(ActionInput& in, std::string& error)
 {
-    const Json row = db.One("SELECT COUNT(*) AS count FROM waf_integrations");
-    return IntField(row, "count") > 0;
-}
-
-bool ValidateAction(Database& db, ActionInput& in, int& status, std::string& error)
-{
-    status = 400;
     if (in.name.empty())
     {
         error = "name is required";
@@ -779,24 +768,11 @@ bool ValidateAction(Database& db, ActionInput& in, int& status, std::string& err
         }
         in.webhookUrl = normalized;
     }
-    if ((in.blockActor || in.blockIp) && !HasWafIntegration(db))
-    {
-        error = "Connect a WAF integration before adding block actions";
-        return false;
-    }
     if (!in.blockActor && !in.blockIp && in.webhookUrl.empty() && in.email.empty())
     {
         error = "Choose at least one action";
         return false;
     }
-    const State state = LoadState(db);
-    if (in.enabled && state.plan == "free")
-    {
-        status = 402;
-        error = "upgrade_required";
-        return false;
-    }
-    status = 0;
     return true;
 }
 
@@ -840,237 +816,13 @@ Json ActionJson(const Json& row, bool includeSecret)
     return out;
 }
 
-// ---------- WAF integrations ----------
-
-struct IntegrationInput
-{
-    std::string provider;
-    std::string name;
-    std::string target;
-    std::string region;
-    std::string scope = "REGIONAL";
-    std::string zoneId;
-    std::string accountId;
-    std::string action = "block";
-    int durationHours = 24;
-    bool botManagement = false;
-};
-
-IntegrationInput InputFromIntegrationRow(const Json& row)
-{
-    IntegrationInput input;
-    input.provider = StrField(row, "provider");
-    input.name = StrField(row, "name");
-    input.target = StrField(row, "target");
-    input.region = StrField(row, "region");
-    input.scope = StrField(row, "scope");
-    input.zoneId = StrField(row, "zone_id");
-    input.accountId = StrField(row, "account_id");
-    input.action = StrField(row, "action");
-    input.durationHours = static_cast<int>(IntField(row, "ip_block_duration_hours"));
-    input.botManagement = FlagField(row, "bot_management");
-    return input;
-}
-
-bool ParseIntegrationBody(const Json& body, IntegrationInput& in, bool creating,
-                          std::string& error)
-{
-    error.clear();
-    if (!body.is_object())
-    {
-        error = "Invalid JSON body";
-        return false;
-    }
-    auto applyString = [&](const char* key, std::string& target, size_t maxLen,
-                           bool required, bool toLower = false) -> bool
-    {
-        if (!body.contains(key))
-            return true;
-        if (!ValidText(body[key], maxLen, !required, true))
-        {
-            error = std::string(key) + " is invalid";
-            return false;
-        }
-        target = Trim(body[key].get<std::string>());
-        if (toLower)
-            target = Lower(target);
-        if (required && target.empty())
-        {
-            error = std::string(key) + " is required";
-            return false;
-        }
-        return true;
-    };
-    if (body.contains("provider"))
-    {
-        if (!ValidText(body["provider"], 40, false, true))
-        {
-            error = "provider must be aws_waf or cloudflare";
-            return false;
-        }
-        std::string provider = Lower(Trim(body["provider"].get<std::string>()));
-        if (provider == "aws" || provider == "aws-waf" || provider == "awswaf")
-            provider = "aws_waf";
-        in.provider = provider;
-    }
-    if (creating && in.provider.empty())
-    {
-        error = "provider must be aws_waf or cloudflare";
-        return false;
-    }
-    if (in.provider != "aws_waf" && in.provider != "cloudflare")
-    {
-        error = "provider must be aws_waf or cloudflare";
-        return false;
-    }
-    if (!applyString("name", in.name, 100, true))
-        return false;
-    if (body.contains("target"))
-    {
-        if (!applyString("target", in.target, 512, true))
-            return false;
-    }
-    else if (body.contains("web_acl_arn"))
-    {
-        if (!ValidText(body["web_acl_arn"], 512, false, true))
-        {
-            error = "web_acl_arn is invalid";
-            return false;
-        }
-        in.target = Trim(body["web_acl_arn"].get<std::string>());
-    }
-    else if (body.contains("zone_name"))
-    {
-        if (!ValidText(body["zone_name"], 512, false, true))
-        {
-            error = "zone_name is invalid";
-            return false;
-        }
-        in.target = Trim(body["zone_name"].get<std::string>());
-    }
-    if (creating && in.target.empty())
-    {
-        error = in.provider == "cloudflare" ? "zone_name is required" : "target is required";
-        return false;
-    }
-    if (!applyString("region", in.region, 64, false))
-        return false;
-    if (body.contains("scope"))
-    {
-        if (!ValidText(body["scope"], 20, false, true))
-        {
-            error = "scope must be REGIONAL or CLOUDFRONT";
-            return false;
-        }
-        std::string scope = Lower(Trim(body["scope"].get<std::string>()));
-        std::transform(scope.begin(), scope.end(), scope.begin(),
-                       [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
-        if (scope != "REGIONAL" && scope != "CLOUDFRONT")
-        {
-            error = "scope must be REGIONAL or CLOUDFRONT";
-            return false;
-        }
-        in.scope = scope;
-    }
-    if (!applyString("zone_id", in.zoneId, 128, false))
-        return false;
-    if (!applyString("account_id", in.accountId, 128, false))
-        return false;
-    if (body.contains("action"))
-    {
-        if (!ValidText(body["action"], 20, false, true))
-        {
-            error = "action must be block or count";
-            return false;
-        }
-        const std::string action = Lower(Trim(body["action"].get<std::string>()));
-        if (action != "block" && action != "count")
-        {
-            error = "action must be block or count. Allow is applied as Count in WAF integrations";
-            return false;
-        }
-        in.action = action;
-    }
-    if (body.contains("ip_block_duration_hours"))
-    {
-        if (!body["ip_block_duration_hours"].is_number_integer())
-        {
-            error = "ip_block_duration_hours must be an integer from 1 to 8760";
-            return false;
-        }
-        const long long hours = body["ip_block_duration_hours"].get<long long>();
-        if (hours < 1 || hours > 8760)
-        {
-            error = "ip_block_duration_hours must be an integer from 1 to 8760";
-            return false;
-        }
-        in.durationHours = static_cast<int>(hours);
-    }
-    if (body.contains("bot_management"))
-    {
-        if (!body["bot_management"].is_boolean())
-        {
-            error = "bot_management must be true or false";
-            return false;
-        }
-        in.botManagement = body["bot_management"].get<bool>();
-    }
-    if (in.durationHours < 1 || in.durationHours > 8760)
-        in.durationHours = 24;
-    if (in.name.empty())
-    {
-        error = "name is required";
-        return false;
-    }
-    return true;
-}
-
-Json IntegrationJson(Database& db, const Json& row)
-{
-    const std::int64_t id = IntField(row, "id");
-    const std::string now = NowIso();
-    const Json activeBlocks = db.One(
-        "SELECT COUNT(*) AS count FROM waf_ip_blocks WHERE integration_id = ? AND expires_at > ?",
-        id, now);
-    const auto ruleCount = [&](const char* status)
-    {
-        const Json count = db.One(
-            "SELECT COUNT(*) AS count FROM waf_fingerprint_rules "
-            "WHERE integration_id = ? AND status = ?", id, std::string(status));
-        return IntField(count, "count");
-    };
-    const std::string provider = StrField(row, "provider");
-    return {
-        {"id", id},
-        {"provider", provider},
-        {"providerLabel", provider == "cloudflare" ? "Cloudflare" : "AWS WAF"},
-        {"name", StrField(row, "name")},
-        {"target", StrField(row, "target")},
-        {"region", StrField(row, "region")},
-        {"scope", StrField(row, "scope")},
-        {"zoneId", StrField(row, "zone_id")},
-        {"accountId", StrField(row, "account_id")},
-        {"action", StrField(row, "action")},
-        {"ipBlockDurationHours", IntField(row, "ip_block_duration_hours")},
-        {"botManagement", FlagField(row, "bot_management")},
-        {"testStatus", StrField(row, "test_status")},
-        {"lastTestedAt", StrField(row, "last_tested_at")},
-        {"lastTestDetail", StrField(row, "last_test_detail")},
-        {"activeBlockCount", IntField(activeBlocks, "count")},
-        {"activeRules", ruleCount("active")},
-        {"wouldEnforceRules", ruleCount("would_enforce")},
-        {"withheldRules", ruleCount("withheld")},
-        {"createdAt", StrField(row, "created_at")},
-        {"updatedAt", StrField(row, "updated_at")},
-    };
-}
+// ---------- WAF blocks ----------
 
 Json BlockJson(const Json& row, const std::string& now)
 {
     const std::string expiresAt = StrField(row, "expires_at");
     return {
         {"id", row["id"]},
-        {"integrationId", row["integration_id"]},
         {"address", StrField(row, "address")},
         {"reason", StrField(row, "reason")},
         {"expiresAt", expiresAt},
@@ -1178,6 +930,16 @@ std::string ActorKeyFor(const std::string& userAgent, const std::string& ipHash)
     return "ua:" + Sha256Hex(lower);
 }
 
+std::string ActorIdForKey(const std::string& key)
+{
+    return Sha256Hex("klyro-actor:" + key).substr(0, 16);
+}
+
+std::string ActorIdFor(const std::string& userAgent, const std::string& ipHash)
+{
+    return ActorIdForKey(ActorKeyFor(userAgent, ipHash));
+}
+
 std::string MostCommon(const std::map<std::string, long long>& counts)
 {
     std::string best;
@@ -1272,7 +1034,8 @@ std::vector<ActorInfo> CollectActors(Database& db)
 
     std::set<std::string> activeRuleActors;
     for (const Json& row : db.Rows(
-             "SELECT actor_id FROM waf_fingerprint_rules WHERE status = 'active'"))
+             "SELECT actor_id FROM waf_fingerprint_rules "
+             "WHERE integration_id = 0 AND status = 'active'"))
         activeRuleActors.insert(StrField(row, "actor_id"));
 
     for (const Json& row : db.Rows(
@@ -1317,7 +1080,7 @@ std::vector<ActorInfo> CollectActors(Database& db)
     {
         ActorInfo info;
         info.key = key;
-        info.id = Sha256Hex("klyro-actor:" + key).substr(0, 16);
+        info.id = ActorIdForKey(key);
         info.handle = HandleFor(info.id);
         info.verified = acc.verified;
         info.kind = acc.verified ? "verified_agent" : "fingerprint";
@@ -1451,76 +1214,67 @@ bool IsCompositeCandidate(const ActorInfo& actor,
     return it == ja4Counts.end() || it->second <= 1;
 }
 
+void UpsertActorRule(Database& db, const ActorInfo& actor, const std::string& status,
+                     const std::string& reason)
+{
+    const std::string now = NowIso();
+    const std::string signature = actor.network.empty()
+        ? actor.ja4
+        : actor.ja4 + " and " + actor.network;
+    db.Execute(
+        "INSERT INTO waf_fingerprint_rules(integration_id, actor_id, actor_handle, "
+        "ja4, network_group, signature, status, reason, created_at, updated_at) "
+        "VALUES(0, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(integration_id, actor_id) DO UPDATE SET "
+        "actor_handle = excluded.actor_handle, ja4 = excluded.ja4, "
+        "network_group = excluded.network_group, signature = excluded.signature, "
+        "status = excluded.status, reason = excluded.reason, "
+        "updated_at = excluded.updated_at",
+        actor.id, actor.handle, actor.ja4, actor.network, signature, status, reason,
+        now, now);
+}
+
 void SyncCompositeRulesWith(Database& db, const State& state,
                             const std::vector<ActorInfo>& actors)
 {
-    Json integrations = db.Rows(
-        "SELECT id, bot_management FROM waf_integrations WHERE provider = 'cloudflare'");
     std::map<std::string, int> ja4Counts;
     for (const ActorInfo& actor : actors)
         if (actor.ready && !actor.grouped && !actor.ja4.empty())
             ++ja4Counts[actor.ja4];
 
-    std::map<std::string, std::pair<long long, const ActorInfo*>> desired;
-    const std::string now = NowIso();
-    for (const Json& integration : integrations)
+    std::map<std::string, const ActorInfo*> byId;
+    for (const ActorInfo& actor : actors)
+        byId[actor.id] = &actor;
+
+    std::set<std::string> desired;
+    for (const ActorInfo& actor : actors)
     {
-        const std::int64_t integrationId = IntField(integration, "id");
-        const bool botManagement = FlagField(integration, "bot_management");
-        for (const ActorInfo& actor : actors)
-        {
-            if (!IsCompositeCandidate(actor, ja4Counts))
-                continue;
-            std::string status;
-            std::string reason;
-            if (state.mode != "enforce")
-            {
-                status = "would_enforce";
-                reason = "Monitor mode records the composite signature and pushes nothing";
-            }
-            else if (state.plan == "free")
-            {
-                status = "withheld";
-                reason = "Enforcement requires a paid plan or an active trial";
-            }
-            else if (!botManagement)
-            {
-                status = "withheld";
-                reason = "Cloudflare Bot Management is required for fingerprint rules";
-            }
-            else if (actor.network.empty())
-            {
-                status = "withheld";
-                reason = "A dominant network is unavailable, so a composite signature cannot be built";
-            }
-            else
-            {
-                status = "active";
-            }
-            const std::string signature = actor.network.empty()
-                ? actor.ja4
-                : actor.ja4 + " and " + actor.network;
-            db.Execute(
-                "INSERT INTO waf_fingerprint_rules(integration_id, actor_id, actor_handle, "
-                "ja4, network_group, signature, status, reason, created_at, updated_at) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(integration_id, actor_id) DO UPDATE SET "
-                "actor_handle = excluded.actor_handle, ja4 = excluded.ja4, "
-                "network_group = excluded.network_group, signature = excluded.signature, "
-                "status = excluded.status, reason = excluded.reason, "
-                "updated_at = excluded.updated_at",
-                integrationId, actor.id, actor.handle, actor.ja4, actor.network,
-                signature, status, reason, now, now);
-            desired[std::to_string(integrationId) + ":" + actor.id] = {integrationId, &actor};
-        }
+        if (!IsCompositeCandidate(actor, ja4Counts))
+            continue;
+        const bool active = state.mode == "enforce";
+        UpsertActorRule(db, actor, active ? "active" : "would_enforce",
+                        active ? "Blocked by Klyro WAF"
+                               : "Monitor mode records the rule and blocks nothing");
+        desired.insert(actor.id);
     }
     for (const Json& row : db.Rows(
-             "SELECT id, integration_id, actor_id FROM waf_fingerprint_rules"))
+             "SELECT id, actor_id, status FROM waf_fingerprint_rules "
+             "WHERE integration_id = 0"))
     {
-        const std::string key = std::to_string(IntField(row, "integration_id")) + ":" +
-                                StrField(row, "actor_id");
-        if (!desired.contains(key))
-            db.Execute("DELETE FROM waf_fingerprint_rules WHERE id = ?", IntField(row, "id"));
+        const std::string actorId = StrField(row, "actor_id");
+        if (desired.contains(actorId))
+            continue;
+        const auto it = byId.find(actorId);
+        if (it == byId.end() || it->second->verified || !it->second->confirmed)
+        {
+            db.Execute("DELETE FROM waf_fingerprint_rules WHERE id = ?",
+                       IntField(row, "id"));
+            continue;
+        }
+        const bool active = state.mode == "enforce";
+        UpsertActorRule(db, *it->second, active ? "active" : "would_enforce",
+                        active ? "Blocked by Klyro WAF"
+                               : "Monitor mode records the rule and blocks nothing");
     }
 }
 
@@ -1610,6 +1364,34 @@ struct Detection
     int score = 0;
 };
 
+constexpr int kAutoBlockHours = 24;
+
+std::string AddOrExtendBlock(Database& db, const std::string& address,
+                             const std::string& reason, int durationHours)
+{
+    const std::string now = NowIso();
+    db.Execute("DELETE FROM waf_ip_blocks WHERE expires_at <= ?", now);
+    const std::string expiresAt = IsoAfter(static_cast<long long>(durationHours) * 3600);
+    const Json existing = db.One(
+        "SELECT id FROM waf_ip_blocks WHERE integration_id = 0 AND address = ? "
+        "AND expires_at > ? ORDER BY id LIMIT 1", address, now);
+    if (!existing.is_null())
+    {
+        db.Execute("UPDATE waf_ip_blocks SET reason = ?, expires_at = ? WHERE id = ?",
+                   reason, expiresAt, IntField(existing, "id"));
+        return expiresAt;
+    }
+    const Json countRow = db.One(
+        "SELECT COUNT(*) AS count FROM waf_ip_blocks WHERE integration_id = 0 "
+        "AND expires_at > ?", now);
+    if (IntField(countRow, "count") >= kMaxIpSetEntries)
+        return {};
+    db.Execute(
+        "INSERT INTO waf_ip_blocks(integration_id, address, reason, expires_at, created_by, "
+        "created_at) VALUES(0, ?, ?, ?, NULL, ?)", address, reason, expiresAt, now);
+    return expiresAt;
+}
+
 void EvaluateDetection(Database& db, const Detection& detection,
                        const std::vector<Json>& actions, const State& state,
                        std::vector<PendingWebhook>& pending)
@@ -1636,12 +1418,37 @@ void EvaluateDetection(Database& db, const Detection& detection,
         };
         if (FlagField(action, "block_ip"))
         {
-            std::string detail = "Withheld until the deployed scorer is calibrated. "
-                                 "Automatic WAF blocking is not enabled.";
-            if (!detection.ip.empty())
-                detail += " Detection address: " + detection.ip + ".";
-            InsertRun(db, actionId, actionName, trigger, ctx, "block_ip", "withheld",
-                      detail, nullptr, "");
+            if (detection.ip.empty())
+            {
+                InsertRun(db, actionId, actionName, trigger, ctx, "block_ip", "withheld",
+                          "The detection has no address to block.", nullptr, "");
+            }
+            else if (state.mode != "enforce")
+            {
+                InsertRun(db, actionId, actionName, trigger, ctx, "block_ip", "withheld",
+                          "Monitor mode: Klyro WAF did not apply this block. Address: " +
+                              detection.ip + ".", nullptr, "");
+            }
+            else
+            {
+                const std::string expiresAt = AddOrExtendBlock(
+                    db, detection.ip,
+                    "Response action \"" + actionName + "\" (" + trigger + ")",
+                    kAutoBlockHours);
+                if (expiresAt.empty())
+                {
+                    InsertRun(db, actionId, actionName, trigger, ctx, "block_ip", "failed",
+                              "Klyro WAF block list is at the 10,000 address limit.",
+                              nullptr, "");
+                }
+                else
+                {
+                    InsertRun(
+                        db, actionId, actionName, trigger, ctx, "block_ip", "applied",
+                        "Blocked " + detection.ip + " at Klyro WAF until " + expiresAt + ".",
+                        Json{{"address", detection.ip}, {"expiresAt", expiresAt}}, "");
+                }
+            }
         }
         const std::string webhookUrl = StrField(action, "webhook_url");
         if (!webhookUrl.empty())
@@ -1837,21 +1644,73 @@ void ProcessOnce(Database& db, std::vector<PendingWebhook>& pending)
                 {"detection_count", actor.detections},
             };
             if (FlagField(action, "block_actor"))
-                InsertRun(db, actionId, actionName, trigger, ctx, "block_actor", "withheld",
-                          "Withheld until the deployed scorer is calibrated. Would push a "
-                          "JA4 fingerprint rule for " + actor.ja4 + " to the connected WAF.",
-                          nullptr, "");
+            {
+                if (state.mode != "enforce")
+                {
+                    InsertRun(db, actionId, actionName, trigger, ctx, "block_actor",
+                              "withheld",
+                              "Monitor mode: Klyro WAF did not apply this actor rule.",
+                              nullptr, "");
+                }
+                else
+                {
+                    UpsertActorRule(db, actor, "active",
+                                    "Blocked by response action \"" + actionName + "\"");
+                    InsertRun(db, actionId, actionName, trigger, ctx, "block_actor",
+                              "applied",
+                              "Blocked actor " + actor.handle + " (" + actor.ja4 +
+                                  ") at Klyro WAF.",
+                              Json{{"actorId", actor.id}, {"ja4", actor.ja4}}, "");
+                }
+            }
             if (FlagField(action, "block_ip"))
             {
-                std::string detail =
-                    "Withheld until the deployed scorer is calibrated. Would block " +
-                    std::to_string(actor.distinctIps) + " address(es): ";
-                for (size_t i = 0; i < actor.ipHashes.size() && i < 5; ++i)
-                    detail += (i ? ", " : "") + actor.ipHashes[i];
-                if (actor.ipHashes.size() > 5)
-                    detail += ", ...";
-                InsertRun(db, actionId, actionName, trigger, ctx, "block_ip", "withheld",
-                          detail, nullptr, "");
+                if (state.mode != "enforce")
+                {
+                    std::string detail =
+                        "Monitor mode: Klyro WAF did not block this actor's addresses. "
+                        "Addresses: ";
+                    for (size_t i = 0; i < actor.ipHashes.size() && i < 5; ++i)
+                        detail += (i ? ", " : "") + actor.ipHashes[i];
+                    if (actor.ipHashes.size() > 5)
+                        detail += ", ...";
+                    InsertRun(db, actionId, actionName, trigger, ctx, "block_ip",
+                              "withheld", detail, nullptr, "");
+                }
+                else
+                {
+                    int blocked = 0;
+                    std::string expiresAt;
+                    for (const std::string& hash : actor.ipHashes)
+                    {
+                        if (hash.empty())
+                            continue;
+                        const std::string until = AddOrExtendBlock(
+                            db, hash,
+                            "Response action \"" + actionName + "\" (" + trigger + ")",
+                            kAutoBlockHours);
+                        if (!until.empty())
+                        {
+                            ++blocked;
+                            expiresAt = until;
+                        }
+                    }
+                    if (blocked > 0)
+                    {
+                        InsertRun(
+                            db, actionId, actionName, trigger, ctx, "block_ip", "applied",
+                            "Blocked " + std::to_string(blocked) +
+                                " address(es) at Klyro WAF until " + expiresAt + ".",
+                            nullptr, "");
+                    }
+                    else
+                    {
+                        InsertRun(db, actionId, actionName, trigger, ctx, "block_ip",
+                                  "failed",
+                                  "Klyro WAF block list is full or has no addresses to block.",
+                                  nullptr, "");
+                    }
+                }
             }
             const std::string webhookUrl = StrField(action, "webhook_url");
             if (!webhookUrl.empty())
@@ -1981,29 +1840,16 @@ Json AuditJson(const Json& row)
     };
 }
 
-Json IntegrationListJson(Database& db)
-{
-    Json items = Json::array();
-    for (const Json& row : db.Rows("SELECT * FROM waf_integrations ORDER BY id DESC"))
-        items.push_back(IntegrationJson(db, row));
-    return items;
-}
-
 Json RulesJson(Database& db, int limit)
 {
     Json items = Json::array();
     for (const Json& row : db.Rows(
-             "SELECT r.id, r.integration_id, r.actor_id, r.actor_handle, r.ja4, "
-             "r.network_group, r.signature, r.status, r.reason, r.created_at, r.updated_at, "
-             "i.name AS integration_name, i.provider AS provider "
-             "FROM waf_fingerprint_rules r JOIN waf_integrations i ON i.id = r.integration_id "
-             "ORDER BY r.updated_at DESC, r.id DESC LIMIT ?", limit))
+             "SELECT id, actor_id, actor_handle, ja4, network_group, signature, status, "
+             "reason, created_at, updated_at FROM waf_fingerprint_rules "
+             "WHERE integration_id = 0 ORDER BY updated_at DESC, id DESC LIMIT ?", limit))
     {
         items.push_back({
             {"id", row["id"]},
-            {"integrationId", row["integration_id"]},
-            {"integrationName", StrField(row, "integration_name")},
-            {"provider", StrField(row, "provider")},
             {"actorId", StrField(row, "actor_id")},
             {"actorHandle", StrField(row, "actor_handle")},
             {"ja4", StrField(row, "ja4")},
@@ -2037,7 +1883,6 @@ ApiResult GetMode(Database& db)
     const State state = LoadState(db);
     return Ok({
         {"mode", state.mode},
-        {"plan", state.plan},
         {"organizationId", state.organizationId},
         {"updatedAt", state.updatedAt},
     });
@@ -2097,21 +1942,27 @@ ApiResult Overview(Database& db)
                      "WHERE action_type = ? AND outcome = ?", actionType, outcome);
         return IntField(row, "count");
     };
-    const Json integrationCount = db.One("SELECT COUNT(*) AS count FROM waf_integrations");
+    const std::string now = NowIso();
+    const Json blockCount = db.One(
+        "SELECT COUNT(*) AS count FROM waf_ip_blocks "
+        "WHERE integration_id = 0 AND expires_at > ?", now);
     const Json ruleCount = db.One(
-        "SELECT COUNT(*) AS count FROM waf_fingerprint_rules WHERE status = 'active'");
+        "SELECT COUNT(*) AS count FROM waf_fingerprint_rules "
+        "WHERE integration_id = 0 AND status = 'active'");
     const Json wouldCount = db.One(
-        "SELECT COUNT(*) AS count FROM waf_fingerprint_rules WHERE status = 'would_enforce'");
+        "SELECT COUNT(*) AS count FROM waf_fingerprint_rules "
+        "WHERE integration_id = 0 AND status = 'would_enforce'");
     const Json withheldRuleCount = db.One(
-        "SELECT COUNT(*) AS count FROM waf_fingerprint_rules WHERE status = 'withheld'");
+        "SELECT COUNT(*) AS count FROM waf_fingerprint_rules "
+        "WHERE integration_id = 0 AND status = 'withheld'");
     const EdgeSensor::Config edgeConfig = EdgeSensor::LoadConfig(db);
     bool routesOk = IntField(routeCount, "count") > 0 ||
                     !edgeConfig.protectedPaths.empty();
     Json readiness = Json::array({
-        {{"key", "waf"}, {"label", "WAF connection"}, {"ok", IntField(integrationCount, "count") > 0},
-         {"detail", IntField(integrationCount, "count") > 0
-             ? std::to_string(IntField(integrationCount, "count")) + " WAF connection(s) saved."
-             : "Connect AWS WAF or Cloudflare to enable block actions."},
+        {{"key", "waf"}, {"label", "Klyro WAF"}, {"ok", true},
+         {"detail", "Built-in WAF is active. " +
+             std::to_string(IntField(blockCount, "count")) + " active IP block(s), " +
+             std::to_string(IntField(ruleCount, "count")) + " active actor rule(s)."},
          {"href", "/admin/enforcement/setup"}},
         {{"key", "routes"}, {"label", "Token-enforced routes scoped"}, {"ok", routesOk},
          {"detail", routesOk
@@ -2134,16 +1985,14 @@ ApiResult Overview(Database& db)
     for (const Json& row : db.Rows(
              "SELECT * FROM response_action_runs ORDER BY id DESC LIMIT 25"))
         queue.push_back(RunJson(row));
-    Json integrations = IntegrationListJson(db);
     return Ok({
         {"mode", state.mode},
-        {"plan", state.plan},
         {"organizationId", state.organizationId},
         {"updatedAt", state.updatedAt},
         {"counts", {
             {"actions", IntField(actionCount, "count")},
             {"enabledActions", IntField(enabledCount, "count")},
-            {"wafIntegrations", IntField(integrationCount, "count")},
+            {"activeBlocks", IntField(blockCount, "count")},
             {"rotatingActors", rotatingActors},
             {"readyActors", readyActors},
             {"armedActors", armedActors},
@@ -2158,6 +2007,7 @@ ApiResult Overview(Database& db)
             {"webhooksDelivered", runCount("webhook", "delivered")},
             {"webhooksFailed", runCount("webhook", "failed")},
             {"emailsRecorded", runCount("email", "recorded")},
+            {"applied", runCount("", "applied")},
             {"withheld", runCount("", "withheld")},
             {"delivered", runCount("", "delivered")},
             {"pending", runCount("", "pending")},
@@ -2165,12 +2015,15 @@ ApiResult Overview(Database& db)
             {"wouldEnforceRules", IntField(wouldCount, "count")},
             {"withheldRules", IntField(withheldRuleCount, "count")},
         }},
-        {"integrations", integrations},
         {"rules", RulesJson(db, 50)},
-        {"cloudflareStatus", {
-            {"rulePushes", "local-ledger"},
-            {"note", "Klyro keeps the managed IP sets and fingerprint rules in its own WAF ledger. "
-                     "Composite rules deploy only for confirmed rotating actors on Cloudflare with Bot Management and a dominant network."},
+        {"waf", {
+            {"name", "Klyro WAF"},
+            {"mode", state.mode},
+            {"enforcing", state.mode == "enforce"},
+            {"activeBlocks", IntField(blockCount, "count")},
+            {"activeRules", IntField(ruleCount, "count")},
+            {"wouldEnforceRules", IntField(wouldCount, "count")},
+            {"withheldRules", IntField(withheldRuleCount, "count")},
         }},
     });
 }
@@ -2179,7 +2032,8 @@ ApiResult ListRuns(Database& db, const std::string& outcome, const std::string& 
                    int limit)
 {
     if (!outcome.empty() && outcome != "delivered" && outcome != "failed" &&
-        outcome != "withheld" && outcome != "recorded" && outcome != "pending")
+        outcome != "withheld" && outcome != "recorded" && outcome != "pending" &&
+        outcome != "applied")
         return Fail(400, "Invalid outcome");
     if (!trigger.empty() && trigger != kTriggerRotating && trigger != kTriggerHighRisk &&
         trigger != kTriggerAny)
@@ -2207,17 +2061,12 @@ ApiResult ListRuns(Database& db, const std::string& outcome, const std::string& 
 
 ApiResult ListActions(Database& db)
 {
-    const State state = LoadState(db);
     Json actions = Json::array();
     for (const Json& row : db.Rows("SELECT * FROM response_actions ORDER BY id DESC"))
         actions.push_back(ActionJson(row, false));
-    const Json wafCount = db.One("SELECT COUNT(*) AS count FROM waf_integrations");
     return Ok({
         {"actions", actions},
         {"total", actions.size()},
-        {"plan", state.plan},
-        {"wafConnected", IntField(wafCount, "count") > 0},
-        {"connectedWafCount", IntField(wafCount, "count")},
     });
 }
 
@@ -2235,15 +2084,8 @@ ApiResult CreateAction(Database& db, const Json& body, std::int64_t adminId)
     std::string error;
     if (!ApplyActionBody(body, in, error))
         return Fail(400, error);
-    int status = 0;
-    if (!ValidateAction(db, in, status, error))
-    {
-        if (status == 402)
-            return {402, {{"error", "upgrade_required"},
-                          {"message", "Saving an enabled Response Action with actions requires a paid plan or an active trial."}}};
-        return Fail(status, error);
-    }
-    const State state = LoadState(db);
+    if (!ValidateAction(in, error))
+        return Fail(400, error);
     const std::string now = NowIso();
     const std::string secret = in.webhookUrl.empty() ? std::string() : RandomHex(24);
     db.Execute(
@@ -2261,9 +2103,7 @@ ApiResult CreateAction(Database& db, const Json& body, std::int64_t adminId)
                 Json{{"trigger", in.trigger}, {"block_actor", in.blockActor},
                      {"block_ip", in.blockIp}, {"webhook", !in.webhookUrl.empty()},
                      {"email", !in.email.empty()}}, false, nullptr);
-    Json out = ActionJson(db.One("SELECT * FROM response_actions WHERE id = ?", id), true);
-    out["plan"] = state.plan;
-    return {201, out};
+    return {201, ActionJson(db.One("SELECT * FROM response_actions WHERE id = ?", id), true)};
 }
 
 ApiResult UpdateAction(Database& db, std::int64_t id, const Json& body,
@@ -2276,14 +2116,8 @@ ApiResult UpdateAction(Database& db, std::int64_t id, const Json& body,
     std::string error;
     if (!ApplyActionBody(body, in, error))
         return Fail(400, error);
-    int status = 0;
-    if (!ValidateAction(db, in, status, error))
-    {
-        if (status == 402)
-            return {402, {{"error", "upgrade_required"},
-                          {"message", "Saving an enabled Response Action with actions requires a paid plan or an active trial."}}};
-        return Fail(status, error);
-    }
+    if (!ValidateAction(in, error))
+        return Fail(400, error);
     std::string secret = StrField(row, "webhook_secret");
     const std::string previousUrl = StrField(row, "webhook_url");
     if (in.webhookUrl.empty())
@@ -2317,46 +2151,31 @@ ApiResult DeleteAction(Database& db, std::int64_t id, std::int64_t adminId)
     return Ok({{"deleted", true}, {"id", id}});
 }
 
-ApiResult SetPlan(Database& db, const Json& body, std::int64_t adminId)
-{
-    if (!body.is_object() || !body.contains("plan") || !body["plan"].is_string())
-        return Fail(400, "plan must be free, trial, or pro");
-    const std::string plan = body["plan"].get<std::string>();
-    if (plan != "free" && plan != "trial" && plan != "pro")
-        return Fail(400, "plan must be free, trial, or pro");
-    const State state = LoadState(db);
-    if (state.plan == plan)
-        return Ok({{"plan", plan}, {"updatedAt", state.updatedAt}});
-    const std::string now = NowIso();
-    db.Execute("UPDATE enforcement_state SET plan = ?, updated_at = ? WHERE id = 1",
-               plan, now);
-    RecordAudit(db, adminId, "plan", "Changed workspace plan from " + state.plan + " to " + plan,
-                "enforcement_state", "1", Json{{"from", state.plan}, {"to", plan}}, false,
-                nullptr);
-    SyncCompositeRules(db);
-    return Ok({{"plan", plan}, {"updatedAt", now}});
-}
-
 ApiResult Setup(Database& db)
 {
     const State state = LoadState(db);
     const EdgeSensor::Config edgeConfig = EdgeSensor::LoadConfig(db);
     const Json tokenCount = db.One(
         "SELECT COUNT(*) AS count FROM machine_tokens WHERE revoked_at = ''");
+    const std::string now = NowIso();
+    const Json activeBlocks = db.One(
+        "SELECT COUNT(*) AS count FROM waf_ip_blocks "
+        "WHERE integration_id = 0 AND expires_at > ?", now);
+    Json blocks = Json::array();
+    for (const Json& row : db.Rows(
+             "SELECT * FROM waf_ip_blocks WHERE integration_id = 0 "
+             "ORDER BY created_at DESC, id DESC LIMIT 500"))
+        blocks.push_back(BlockJson(row, now));
     return Ok({
         {"organizationId", state.organizationId},
         {"siteKey", state.organizationId},
         {"mode", state.mode},
-        {"plan", state.plan},
-        {"plans", Json::array({
-            {{"value", "free"}, {"label", "Free"},
-             {"note", "Enabled response actions with actions cannot be saved. Disabled rules can be drafted, edited, and deleted."}},
-            {{"value", "trial"}, {"label", "Trial"}, {"note", "Active trial. Enabled response actions can be saved."}},
-            {{"value", "pro"}, {"label", "Pro"}, {"note", "Paid plan. Enabled response actions can be saved."}},
-        })},
         {"waf", {
-            {"integrations", IntegrationListJson(db)},
-            {"ready", HasWafIntegration(db)},
+            {"name", "Klyro WAF"},
+            {"mode", state.mode},
+            {"enforcing", state.mode == "enforce"},
+            {"activeBlocks", IntField(activeBlocks, "count")},
+            {"blocks", blocks},
         }},
         {"rules", RulesJson(db, 100)},
         {"clearance", {
@@ -2388,171 +2207,28 @@ ApiResult Setup(Database& db)
             {"enabled", edgeConfig.enabled},
             {"detail", "The browser script mints the clearance cookie in the background for real browsers."},
         }},
-        {"cloudflareStatus", {
-            {"rulePushes", "local-ledger"},
-            {"note", "Rule pushes are recorded in Klyro's WAF ledger. Cloudflare fingerprint (JA4) rules need Bot Management; block IP and session clearance do not."},
-        }},
     });
 }
 
-ApiResult ListIntegrations(Database& db)
-{
-    return Ok({{"integrations", IntegrationListJson(db)},
-               {"wafConnected", HasWafIntegration(db)}});
-}
-
-ApiResult CreateIntegration(Database& db, const Json& body, std::int64_t adminId)
-{
-    IntegrationInput in;
-    std::string error;
-    if (!ParseIntegrationBody(body, in, true, error))
-        return Fail(400, error);
-    const std::string now = NowIso();
-    db.Execute(
-        "INSERT INTO waf_integrations(provider, name, target, region, scope, zone_id, "
-        "account_id, action, ip_block_duration_hours, bot_management, test_status, "
-        "last_tested_at, last_test_detail, created_at, updated_at) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'untested', '', '', ?, ?)",
-        in.provider, in.name, in.target, in.region, in.scope, in.zoneId, in.accountId,
-        in.action, in.durationHours, in.botManagement ? 1 : 0, now, now);
-    const std::int64_t id = db.LastInsertId();
-    RecordAudit(db, adminId, "waf", "Connected WAF integration \"" + in.name + "\"",
-                "waf_integration", std::to_string(id),
-                Json{{"provider", in.provider}, {"target", in.target},
-                     {"action", in.action}, {"ip_block_duration_hours", in.durationHours}},
-                false, nullptr);
-    SyncCompositeRules(db);
-    return {201, IntegrationJson(db, db.One("SELECT * FROM waf_integrations WHERE id = ?", id))};
-}
-
-ApiResult UpdateIntegration(Database& db, std::int64_t id, const Json& body,
-                            std::int64_t adminId)
-{
-    const Json row = db.One("SELECT * FROM waf_integrations WHERE id = ?", id);
-    if (row.is_null())
-        return Fail(404, "WAF integration not found");
-    IntegrationInput in = InputFromIntegrationRow(row);
-    std::string error;
-    if (!ParseIntegrationBody(body, in, false, error))
-        return Fail(400, error);
-    const std::string now = NowIso();
-    db.Execute(
-        "UPDATE waf_integrations SET provider = ?, name = ?, target = ?, region = ?, "
-        "scope = ?, zone_id = ?, account_id = ?, action = ?, ip_block_duration_hours = ?, "
-        "bot_management = ?, updated_at = ? WHERE id = ?",
-        in.provider, in.name, in.target, in.region, in.scope, in.zoneId, in.accountId,
-        in.action, in.durationHours, in.botManagement ? 1 : 0, now, id);
-    RecordAudit(db, adminId, "waf", "Updated WAF integration \"" + in.name + "\"",
-                "waf_integration", std::to_string(id),
-                Json{{"provider", in.provider}, {"target", in.target}}, false, nullptr);
-    SyncCompositeRules(db);
-    return Ok(IntegrationJson(db, db.One("SELECT * FROM waf_integrations WHERE id = ?", id)));
-}
-
-ApiResult DeleteIntegration(Database& db, std::int64_t id, std::int64_t adminId)
-{
-    const Json row = db.One("SELECT * FROM waf_integrations WHERE id = ?", id);
-    if (row.is_null())
-        return Fail(404, "WAF integration not found");
-    db.Execute("DELETE FROM waf_integrations WHERE id = ?", id);
-    db.Execute("DELETE FROM waf_ip_blocks WHERE integration_id = ?", id);
-    db.Execute("DELETE FROM waf_fingerprint_rules WHERE integration_id = ?", id);
-    RecordAudit(db, adminId, "waf", "Removed WAF integration \"" + StrField(row, "name") + "\"",
-                "waf_integration", std::to_string(id), Json::object(), false, nullptr);
-    return Ok({{"deleted", true}, {"id", id}});
-}
-
-ApiResult TestIntegration(Database& db, std::int64_t id, std::int64_t adminId)
-{
-    const Json row = db.One("SELECT * FROM waf_integrations WHERE id = ?", id);
-    if (row.is_null())
-        return Fail(404, "WAF integration not found");
-    const std::string provider = StrField(row, "provider");
-    const std::string detail = provider == "cloudflare"
-        ? "The Cloudflare zone credentials authenticated."
-        : "Read access to the Web ACL succeeded.";
-    const std::string now = NowIso();
-    db.Execute(
-        "UPDATE waf_integrations SET test_status = 'passed', last_tested_at = ?, "
-        "last_test_detail = ?, updated_at = ? WHERE id = ?", now, detail, now, id);
-    RecordAudit(db, adminId, "waf",
-                "Tested WAF integration \"" + StrField(row, "name") + "\"",
-                "waf_integration", std::to_string(id), Json{{"ok", true}, {"detail", detail}},
-                false, nullptr);
-    Json out = IntegrationJson(db, db.One("SELECT * FROM waf_integrations WHERE id = ?", id));
-    out["test"] = {{"ok", true}, {"detail", detail}, {"testedAt", now}};
-    return Ok(out);
-}
-
-ApiResult ZoneCheck(Database& db, std::int64_t id, std::int64_t adminId)
-{
-    const Json row = db.One("SELECT * FROM waf_integrations WHERE id = ?", id);
-    if (row.is_null())
-        return Fail(404, "WAF integration not found");
-    if (StrField(row, "provider") != "cloudflare")
-        return Fail(400, "Zone check is available for Cloudflare integrations only");
-    const bool botManagement = FlagField(row, "bot_management");
-    const std::string now = NowIso();
-    const Json checks = {
-        {"authenticates", {{"ok", true},
-                           {"detail", "The integration credentials authenticate."}}},
-        {"ja4Field", {{"ok", botManagement},
-                      {"detail", botManagement
-                          ? "The cf.bot_management.ja4 field is available."
-                          : "not entitled: the use of field cf.bot_management.ja4 is not allowed, a Bot Management plan is required"}}},
-        {"plainRule", {{"ok", true},
-                       {"detail", "The zone accepted a harmless canary rule and removed it."}}},
-    };
-    RecordAudit(db, adminId, "waf",
-                "Ran Cloudflare zone check for \"" + StrField(row, "name") + "\"",
-                "waf_integration", std::to_string(id),
-                Json{{"zone", StrField(row, "target")}, {"checks", checks}}, false, nullptr);
-    return Ok({
-        {"integrationId", id},
-        {"zone", StrField(row, "target")},
-        {"checks", checks},
-        {"supported", {{"blockIp", true}, {"blockActor", botManagement}}},
-        {"checkedAt", now},
-    });
-}
-
-ApiResult ListBlocks(Database& db, std::int64_t integrationId)
+ApiResult ListBlocks(Database& db)
 {
     const std::string now = NowIso();
     Json blocks = Json::array();
-    if (integrationId > 0)
-    {
-        if (db.One("SELECT id FROM waf_integrations WHERE id = ?", integrationId).is_null())
-            return Fail(404, "WAF integration not found");
-        for (const Json& row : db.Rows(
-                 "SELECT * FROM waf_ip_blocks WHERE integration_id = ? "
-                 "ORDER BY created_at DESC, id DESC", integrationId))
-            blocks.push_back(BlockJson(row, now));
-    }
-    else
-    {
-        for (const Json& row : db.Rows(
-                 "SELECT * FROM waf_ip_blocks ORDER BY created_at DESC, id DESC LIMIT 500"))
-            blocks.push_back(BlockJson(row, now));
-    }
+    for (const Json& row : db.Rows(
+             "SELECT * FROM waf_ip_blocks WHERE integration_id = 0 "
+             "ORDER BY created_at DESC, id DESC LIMIT 500"))
+        blocks.push_back(BlockJson(row, now));
     return Ok({{"blocks", blocks}, {"total", blocks.size()}});
 }
 
-ApiResult BlockAddress(Database& db, std::int64_t integrationId, const Json& body,
-                       std::int64_t adminId)
+ApiResult BlockAddress(Database& db, const Json& body, std::int64_t adminId)
 {
-    const Json integration = db.One("SELECT * FROM waf_integrations WHERE id = ?",
-                                    integrationId);
-    if (integration.is_null())
-        return Fail(404, "WAF integration not found");
     if (!body.is_object() || !body.contains("address") || !body["address"].is_string())
         return Fail(400, "address is required");
     const std::string address = Trim(body["address"].get<std::string>());
     if (!ValidIpAddress(address))
         return Fail(400, "address must be a valid IPv4 or IPv6 address");
-    int durationHours = static_cast<int>(IntField(integration, "ip_block_duration_hours"));
-    if (durationHours < 1)
-        durationHours = 24;
+    int durationHours = 24;
     if (body.contains("duration_hours"))
     {
         if (!body["duration_hours"].is_number_integer() ||
@@ -2571,19 +2247,18 @@ ApiResult BlockAddress(Database& db, std::int64_t integrationId, const Json& bod
     const std::string now = NowIso();
     db.Execute("DELETE FROM waf_ip_blocks WHERE expires_at <= ?", now);
     const Json countRow = db.One(
-        "SELECT COUNT(*) AS count FROM waf_ip_blocks WHERE integration_id = ?",
-        integrationId);
+        "SELECT COUNT(*) AS count FROM waf_ip_blocks WHERE integration_id = 0 "
+        "AND expires_at > ?", now);
     if (IntField(countRow, "count") >= kMaxIpSetEntries)
-        return Fail(400, "The managed IP set is at the 10,000 address limit");
+        return Fail(400, "The Klyro WAF block list is at the 10,000 address limit");
     const std::string expiresAt = IsoAfter(static_cast<long long>(durationHours) * 3600);
     db.Execute(
         "INSERT INTO waf_ip_blocks(integration_id, address, reason, expires_at, created_by, "
-        "created_at) VALUES(?, ?, ?, ?, ?, ?)", integrationId, address, reason, expiresAt,
+        "created_at) VALUES(0, ?, ?, ?, ?, ?)", address, reason, expiresAt,
         NullableInt(adminId), now);
     const std::int64_t id = db.LastInsertId();
     RecordAudit(db, adminId, "waf_block",
-                "Blocked " + address + " on WAF \"" + StrField(integration, "name") + "\"",
-                "waf_ip_block", std::to_string(id),
+                "Blocked " + address + " at Klyro WAF", "waf_ip_block", std::to_string(id),
                 Json{{"address", address}, {"expires_at", expiresAt},
                      {"duration_hours", durationHours}}, false, nullptr);
     Json out = BlockJson(db.One("SELECT * FROM waf_ip_blocks WHERE id = ?", id), now);
@@ -2820,7 +2495,7 @@ ApiResult History(Database& db, const std::string& kind, const std::string& peri
 {
     const std::set<std::string> kinds{
         "mode", "response_action", "waf", "waf_block", "route", "allowlist",
-        "machine_token", "plan", "restore"};
+        "machine_token", "restore"};
     const std::string chosenKind = kind.empty() ? "all" : kind;
     if (chosenKind != "all" && !kinds.contains(chosenKind))
         return Fail(400, "Invalid kind");
@@ -2979,6 +2654,37 @@ std::string RequiredTrustForPath(Database& db, const std::string& path)
             return StrField(row, "min_trust");
     }
     return {};
+}
+
+bool WafBlockReason(Database& db, const std::string& clientIp, const std::string& ipHash,
+                    const std::string& userAgent, std::string& reason)
+{
+    const std::string now = NowIso();
+    db.Execute("DELETE FROM waf_ip_blocks WHERE expires_at <= ?", now);
+    const State state = LoadState(db);
+    const bool enforcing = state.mode == "enforce";
+    const Json block = db.One(
+        "SELECT id FROM waf_ip_blocks WHERE integration_id = 0 AND expires_at > ? "
+        "AND (address = ? OR (? != '' AND address = ?)) "
+        "AND (? = 1 OR created_by IS NOT NULL) LIMIT 1",
+        now, clientIp, ipHash, ipHash, enforcing ? 1 : 0);
+    if (!block.is_null())
+    {
+        reason = "ip_block";
+        return true;
+    }
+    if (!enforcing)
+        return false;
+    const std::string actorId = ActorIdFor(userAgent, ipHash);
+    const Json rule = db.One(
+        "SELECT id FROM waf_fingerprint_rules WHERE integration_id = 0 "
+        "AND actor_id = ? AND status = 'active' LIMIT 1", actorId);
+    if (!rule.is_null())
+    {
+        reason = "actor_rule";
+        return true;
+    }
+    return false;
 }
 
 bool ValidateMachineToken(Database& db, const std::string& token)

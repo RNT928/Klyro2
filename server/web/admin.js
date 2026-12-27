@@ -2490,20 +2490,20 @@
     approval: "actions",
   };
   const ENFORCEMENT_PERIODS = [["24h", "24 hours"], ["7d", "7 days"], ["30d", "30 days"]];
-  const ENFORCEMENT_PLAN_LABELS = { free: "Free", trial: "Trial", pro: "Pro" };
   const OUTCOME_LABELS = {
     delivered: ["Delivered", "badge-ok"],
     failed: ["Failed", "badge-danger"],
+    applied: ["Applied", "badge-ok"],
     withheld: ["Withheld", "badge-warn"],
     recorded: ["Recorded", "badge-info"],
     pending: ["Pending", "badge"],
   };
   const HISTORY_KIND_LABELS = {
-    all: "All changes", mode: "Mode", response_action: "Response actions", waf: "WAF integrations",
+    all: "All changes", mode: "Mode", response_action: "Response actions", waf: "WAF",
     waf_block: "IP blocks", route: "Routes", allowlist: "Allowlist", machine_token: "Machine tokens",
-    plan: "Plan", restore: "Restore",
+    restore: "Restore",
   };
-  const HISTORY_KINDS = ["mode", "response_action", "waf", "waf_block", "route", "allowlist", "machine_token", "plan", "restore"];
+  const HISTORY_KINDS = ["mode", "response_action", "waf", "waf_block", "route", "allowlist", "machine_token", "restore"];
 
   function enforcementPageUrl(tab, extra) {
     const params = new URLSearchParams();
@@ -2540,16 +2540,14 @@
     const queue = Array.isArray(data.queue) ? data.queue : [];
     const rules = Array.isArray(data.rules) ? data.rules : [];
     const mode = data.mode === "enforce" ? "enforce" : "monitor";
-    const plan = data.plan || "trial";
     return `
-      ${plan === "free" ? bannerHtml("The workspace is on the <strong>Free</strong> plan. Enabled response actions with actions cannot be saved. Disabled rules can still be drafted, edited, and deleted. Change the plan on <a href=\"/admin/enforcement/setup\" data-link>Setup</a>.", "warn") : bannerHtml("The workspace is on the <strong>" + esc(ENFORCEMENT_PLAN_LABELS[plan] || plan) + "</strong> plan. Enabled response actions with actions can be saved.", "info")}
       <section class="card" aria-labelledby="enf-mode-title">
         <div class="subhead"><h2 id="enf-mode-title">Enforcement mode</h2>${badgeHtml(mode === "enforce" ? "Enforce" : "Monitor", mode === "enforce" ? "badge-ok" : "badge-warn")}</div>
-        <p class="card-sub">Monitor records the signals enforcement would apply and pushes nothing. Enforce makes the clearance gate active on scoped routes and lets composite signatures deploy to Cloudflare.</p>
+        <p class="card-sub">Monitor records the signals enforcement would apply and blocks nothing. Enforce makes the clearance gate active on scoped routes and lets Klyro WAF block addresses and actors.</p>
         <form id="enf-mode-form" class="search-row">
           <div class="radio-cards" style="flex:1 1 420px">
-            <label class="radio-card"><input type="radio" name="mode" value="monitor" ${mode === "monitor" ? "checked" : ""}><span><strong>Monitor</strong><span>Record would-enforce signals. Push and block nothing.</span></span></label>
-            <label class="radio-card"><input type="radio" name="mode" value="enforce" ${mode === "enforce" ? "checked" : ""}><span><strong>Enforce</strong><span>Live enforcement on scoped routes and eligible composite signatures.</span></span></label>
+            <label class="radio-card"><input type="radio" name="mode" value="monitor" ${mode === "monitor" ? "checked" : ""}><span><strong>Monitor</strong><span>Record would-enforce signals. Block nothing.</span></span></label>
+            <label class="radio-card"><input type="radio" name="mode" value="enforce" ${mode === "enforce" ? "checked" : ""}><span><strong>Enforce</strong><span>Live enforcement on scoped routes and Klyro WAF blocks.</span></span></label>
           </div>
           <button type="submit" class="btn btn-primary">Save mode</button>
         </form>
@@ -2557,30 +2555,31 @@
       <div class="tiles">
         ${tile("Enabled actions", fmtNumber(counts.enabledActions), fmtNumber(counts.actions) + " response actions")}
         ${tile("Rotating actors", fmtNumber(counts.rotatingActors), fmtNumber(counts.readyActors) + " ready to arm")}
-        ${tile("Armed actors", fmtNumber(counts.armedActors), "Composite rules active on Cloudflare")}
+        ${tile("Armed actors", fmtNumber(counts.armedActors), "Fingerprint rules active at Klyro WAF")}
+        ${tile("Active WAF blocks", fmtNumber(Number(counts.activeBlocks || 0)), "Addresses currently blocked by Klyro WAF")}
+        ${tile("WAF blocks applied", fmtNumber(Number(loop.applied || 0)), "Blocks and actor rules that took effect")}
         ${tile("Webhooks delivered", fmtNumber(loop.webhooksDelivered), fmtNumber(loop.webhooksFailed) + " failed")}
-        ${tile("Withheld blocks", fmtNumber(loop.withheld), "Automatic WAF changes held by calibration", Number(loop.withheld || 0) > 0 ? "tile-warn" : "")}
+        ${tile("Withheld actions", fmtNumber(loop.withheld), "Monitor mode actions not applied", Number(loop.withheld || 0) > 0 ? "tile-warn" : "")}
         ${tile("Emails recorded", fmtNumber(loop.emailsRecorded), "Outbox messages for rotating actors")}
       </div>
-      ${bannerHtml("Block IP and Block actor at WAF are <strong>recorded as withheld</strong> until the deployed scorer is calibrated. Webhook and Email actions are delivered automatically when their trigger fires. In Monitor mode, Cloudflare composite signatures are recorded as would-enforce and pushed nowhere.", "info")}
+      ${bannerHtml("In Enforce mode, Block IP and Block actor at WAF are <strong>applied by Klyro WAF</strong>. In Monitor mode they are recorded as withheld. Webhook and Email actions run when their trigger fires.", "info")}
       <div class="grid-2">
         <section class="card" aria-labelledby="enf-readiness-title">
           <h2 id="enf-readiness-title">Readiness checks</h2>
           <div class="records" style="margin-top:12px">${readiness.map((check) => `<div class="record"><strong>${esc(check.label)} ${badgeHtml(check.ok ? "Pass" : "Needs setup", check.ok ? "badge-ok" : "badge-warn")}</strong><span class="muted small">${esc(check.detail || "")}</span><div style="margin-top:6px"><a class="btn-link" href="${esc(check.href || "/admin/enforcement/setup")}" data-link>Open</a></div></div>`).join("") || emptyHtml("No readiness checks.")}</div>
         </section>
-        <section class="card" aria-labelledby="enf-cloudflare-title">
-          <h2 id="enf-cloudflare-title">Cloudflare status</h2>
-          <p class="card-sub">${esc((data.cloudflareStatus && data.cloudflareStatus.note) || "No Cloudflare status.")}</p>
-          <dl class="dl"><dt>Rule pushes</dt><dd><code>${esc((data.cloudflareStatus && data.cloudflareStatus.rulePushes) || "local-ledger")}</code></dd><dt>Organization ID</dt><dd><code>${esc(data.organizationId || "—")}</code></dd></dl>
+        <section class="card" aria-labelledby="enf-waf-status-title">
+          <h2 id="enf-waf-status-title">Klyro WAF</h2>
+          <p class="card-sub">Klyro WAF runs inside Klyro. In Enforce mode it refuses requests from blocked addresses and actors. Manual IP blocks apply in Monitor and Enforce mode.</p>
+          <dl class="dl"><dt>Mode</dt><dd>${esc((data.waf && data.waf.mode) || mode)}</dd><dt>Active IP blocks</dt><dd>${fmtNumber(Number((data.waf && data.waf.activeBlocks) || 0))}</dd><dt>Active actor rules</dt><dd>${fmtNumber(Number((data.waf && data.waf.activeRules) || 0))}</dd><dt>Organization ID</dt><dd><code>${esc(data.organizationId || "—")}</code></dd></dl>
         </section>
       </div>
       <section class="card" aria-labelledby="enf-composite-title">
         <div class="subhead"><h2 id="enf-composite-title">Composite signatures</h2><span class="muted small">${fmtNumber(rules.length)} shown</span></div>
         ${tableHtml([
-          { key: "integration", label: "WAF" }, { key: "actor", label: "Actor" }, { key: "signature", label: "Composite signature" },
+          { key: "actor", label: "Actor" }, { key: "signature", label: "Composite signature" },
           { key: "status", label: "Status" }, { key: "reason", label: "Reason" },
         ], rules.map((rule) => ({
-          integration: `${esc(rule.integrationName || "WAF")}<span class="sub">${esc(rule.provider || "")}</span>`,
           actor: esc(rule.actorHandle || rule.actorId || "—"),
           signature: `<code class="wrap-anywhere">${esc(rule.signature || rule.ja4 || "—")}</code>`,
           status: badgeHtml(rule.status === "active" ? "Active" : rule.status === "withheld" ? "Withheld" : "Would enforce", rule.status === "active" ? "badge-ok" : rule.status === "withheld" ? "badge-warn" : "badge-info"),
@@ -2667,7 +2666,7 @@
       </div>`;
   }
 
-  function enforcementActionsHtml(data, context, plan) {
+  function enforcementActionsHtml(data, context) {
     const actions = Array.isArray(data.actions) ? data.actions : [];
     const rows = actions.map((action) => {
       const labels = [];
@@ -2687,9 +2686,7 @@
     });
     return `
       ${context && context.label ? bannerHtml(esc(context.label), "info") : ""}
-      ${plan === "free" ? bannerHtml("The workspace is on the <strong>Free</strong> plan. You can save a new rule only while it is disabled. Existing enabled rules still run.", "warn") : ""}
-      ${data.wafConnected ? "" : bannerHtml("No WAF is connected. Block actions need a connected AWS WAF or Cloudflare integration. <a href=\"/admin/enforcement/setup\" data-link>Connect a WAF</a>", "warn")}
-      ${bannerHtml("Each Response Action has a name, an enabled toggle, one trigger, and one or more actions. Block actor at WAF and Email are offered only on the confirmed rotating actor trigger. Automatic blocks are recorded as withheld until the scorer is calibrated.", "info")}
+      ${bannerHtml("Each Response Action has a name, an enabled toggle, one trigger, and one or more actions. Block actor at WAF and Email are offered only on the confirmed rotating actor trigger. Block actions apply at Klyro WAF in Enforce mode. In Monitor mode they are recorded as withheld.", "info")}
       <div class="page-actions" style="margin-bottom:14px"><button type="button" class="btn btn-primary" id="new-response-action">New action</button></div>
       <section class="card" aria-labelledby="enf-actions-title">
         <div class="subhead"><h2 id="enf-actions-title">Response Actions</h2><span class="muted small">${fmtNumber(actions.length)} configured</span></div>
@@ -2714,8 +2711,6 @@
   function openResponseActionDialog(options) {
     const action = options.action || null;
     const context = options.context || {};
-    const wafConnected = Boolean(options.wafConnected);
-    const plan = options.plan || "trial";
     const editing = Boolean(action);
     const triggerDefault = (action && action.trigger) || context.trigger || "high_risk_detection";
     const thresholdDefault = (action && action.score_threshold) || context.threshold || 80;
@@ -2734,16 +2729,15 @@
       <div class="field" id="ra-threshold-field"><label for="ra-threshold">Score threshold</label><input id="ra-threshold" name="score_threshold" type="number" min="1" max="100" step="1" value="${esc(String(thresholdDefault))}"><span class="hint">Default 80. A detection at or above this score fires the action.</span></div>
       <fieldset class="fieldset"><legend>Actions</legend>
         <div class="check-list" style="flex-direction:column;gap:10px;background:transparent;border:0;padding:0">
-          <label class="check"><input type="checkbox" id="ra-block-actor" name="block_actor" ${state.block_actor ? "checked" : ""}><span><strong>Block actor at WAF</strong><span class="hint" style="display:block">Pushes a JA4 fingerprint rule to the connected WAF, blocking the actor across every IP. Requires the rotating-actor trigger and a connected WAF.</span></span></label>
-          <label class="check"><input type="checkbox" id="ra-block-ip" name="block_ip" ${state.block_ip ? "checked" : ""}><span><strong>Block IP</strong><span class="hint" style="display:block">Adds IP addresses to the WAF block list with automatic expiry. On the rotating-actor trigger it covers every address the actor used.</span></span></label>
+          <label class="check"><input type="checkbox" id="ra-block-actor" name="block_actor" ${state.block_actor ? "checked" : ""}><span><strong>Block actor at WAF</strong><span class="hint" style="display:block">Adds a JA4 fingerprint rule at Klyro WAF, blocking the actor across every IP. Requires the rotating-actor trigger.</span></span></label>
+          <label class="check"><input type="checkbox" id="ra-block-ip" name="block_ip" ${state.block_ip ? "checked" : ""}><span><strong>Block IP</strong><span class="hint" style="display:block">Adds IP addresses to the Klyro WAF block list with automatic 24-hour expiry. On the rotating-actor trigger it covers every address the actor used.</span></span></label>
           <label class="check"><input type="checkbox" id="ra-webhook-toggle" name="webhook_toggle" ${state.webhook ? "checked" : ""}><span><strong>Webhook</strong><span class="hint" style="display:block">POSTs a JSON event to an https:// URL you provide.</span></span></label>
           <label class="check"><input type="checkbox" id="ra-email-toggle" name="email_toggle" ${state.email ? "checked" : ""}><span><strong>Email</strong><span class="hint" style="display:block">Emails a recipient when an actor is confirmed rotating. Requires the rotating-actor trigger.</span></span></label>
         </div>
         <div class="field" id="ra-webhook-field" style="margin-top:12px"><label for="ra-webhook">Webhook URL</label><input id="ra-webhook" name="webhook_url" type="url" maxlength="512" placeholder="https://example.com/hooks/klyro" value="${esc(state.webhook || "")}"></div>
         <div class="field" id="ra-email-field" style="margin-top:12px"><label for="ra-email">Email recipient</label><input id="ra-email" name="email_recipient" type="email" maxlength="254" placeholder="security@example.com" value="${esc(state.email || "")}"></div>
       </fieldset>
-      ${!wafConnected ? `<p class="form-note">No WAF is connected. Connect one on <a href="/admin/enforcement/setup" data-link>Setup</a> before you add block actions.</p>` : ""}
-      <p class="form-note">${plan === "free" ? "The workspace is on Free. Save this rule disabled, or change the plan on Setup." : "Enabled rules with actions are saved on the active plan."} Automatic WAF blocking is recorded as withheld until the scorer is calibrated.</p>
+      <p class="form-note">Block actions apply at Klyro WAF in Enforce mode. In Monitor mode they are recorded as withheld.</p>
       <label class="check"><input type="checkbox" name="enabled" ${!action || action.enabled ? "checked" : ""}><span><strong>Enabled</strong><span class="hint" style="display:block">Disabled rules are drafted and never evaluated.</span></span></label>`;
     openDialog({
       title: editing ? "Edit response action" : "New response action",
@@ -2763,10 +2757,8 @@
           const trigger = (form.querySelector('input[name="trigger"]:checked') || {}).value || "high_risk_detection";
           const rotating = trigger === "confirmed_rotating_actor";
           thresholdField.hidden = trigger !== "high_risk_detection";
-          blockActor.disabled = !rotating || !wafConnected;
+          blockActor.disabled = !rotating;
           if (!rotating) blockActor.checked = false;
-          blockIp.disabled = !wafConnected;
-          if (!wafConnected) blockIp.checked = false;
           emailToggle.disabled = !rotating;
           if (!rotating) emailToggle.checked = false;
           webhookField.hidden = !webhookToggle.checked;
@@ -2810,30 +2802,43 @@
   }
 
   function enforcementSetupHtml(data) {
-    const integrations = (data.waf && Array.isArray(data.waf.integrations)) ? data.waf.integrations : [];
+    const waf = data.waf || {};
+    const blocks = Array.isArray(waf.blocks) ? waf.blocks : [];
     const rules = Array.isArray(data.rules) ? data.rules : [];
-    const plans = Array.isArray(data.plans) ? data.plans : [];
     const clearance = data.clearance || {};
     const edgeValidator = data.edgeValidator || {};
     const attester = clearance.attester || {};
-    const cloudflare = data.cloudflareStatus || {};
     return `
       <section class="card" aria-labelledby="enf-waf-title">
-        <div class="subhead"><h2 id="enf-waf-title">WAF connections</h2><button type="button" class="btn btn-sm btn-primary" id="new-waf-integration">Add WAF integration</button></div>
-        <p class="card-sub">Block actions push to a connected WAF. Klyro records managed IP sets and fingerprint rules in its own enforcement ledger.</p>
+        <div class="subhead"><h2 id="enf-waf-title">Klyro WAF</h2><span class="muted small">${badgeHtml(waf.enforcing ? "Enforcing" : "Monitor", waf.enforcing ? "badge-ok" : "badge-warn")}</span></div>
+        <p class="card-sub">Klyro WAF is built in. It refuses requests from blocked IP addresses and from actor fingerprint rules. Manual IP blocks apply in Monitor and Enforce mode. Automatic blocks and actor rules apply in Enforce mode. Current mode: <strong>${esc(waf.mode || data.mode || "monitor")}</strong>.</p>
+        <div class="tiles">
+          ${tile("Active IP blocks", fmtNumber(Number(waf.activeBlocks || 0)), "Expiring addresses in the block list")}
+          ${tile("Fingerprint rules", fmtNumber(rules.length), "Armed and would-enforce actor rules")}
+        </div>
+        <div class="subhead"><h2 id="enf-blocks-title">Blocked addresses</h2><button type="button" class="btn btn-sm btn-primary" id="new-waf-block">Block an address</button></div>
         ${tableHtml([
-          { key: "name", label: "Name" }, { key: "target", label: "Target" }, { key: "action", label: "IP set action" },
-          { key: "duration", label: "IP block duration" }, { key: "status", label: "Status" },
-          { key: "usage", label: "Managed rules" }, { key: "buttons", label: "Actions" },
-        ], integrations.map((item) => ({
-          name: `<span class="cell-main">${esc(item.name)}</span><span class="sub">${esc(item.providerLabel || item.provider)}${item.region ? " · " + esc(item.region) : ""}${item.scope ? " · " + esc(item.scope) : ""}</span>`,
-          target: `<span class="wrap-anywhere">${esc(item.target || "—")}</span>${item.provider === "cloudflare" ? `<span class="sub">Bot Management: ${item.botManagement ? "available" : "not available"}</span>` : ""}`,
-          action: badgeHtml(item.action === "count" ? "Count" : "Block", item.action === "count" ? "badge-warn" : "badge-ok"),
-          duration: fmtNumber(item.ipBlockDurationHours) + " h",
-          status: item.testStatus === "passed" ? badgeHtml("Test passed", "badge-ok") : badgeHtml("Untested", "badge"),
-          usage: `${fmtNumber(item.activeRules)} active · ${fmtNumber(item.wouldEnforceRules)} would enforce · ${fmtNumber(item.withheldRules)} withheld<span class="sub">${fmtNumber(item.activeBlockCount)} active IP blocks</span>`,
-          buttons: `<div class="cell-actions"><button type="button" class="btn btn-sm" data-waf-op="test" data-id="${item.id}">Test</button>${item.provider === "cloudflare" ? `<button type="button" class="btn btn-sm" data-waf-op="zone-check" data-id="${item.id}">Zone check</button>` : ""}<button type="button" class="btn btn-sm" data-waf-op="manage" data-id="${item.id}">Block an address</button><button type="button" class="btn btn-sm" data-waf-op="edit" data-id="${item.id}">Edit</button><button type="button" class="btn btn-sm btn-danger" data-waf-op="delete" data-id="${item.id}">Remove</button></div>`,
-        })), "WAF connections", "No WAF is connected yet. Add AWS WAF or Cloudflare to enable block actions.")}
+          { key: "address", label: "Address" }, { key: "reason", label: "Reason" }, { key: "expires", label: "Expires" },
+          { key: "status", label: "Status" }, { key: "buttons", label: "" },
+        ], blocks.map((block) => ({
+          address: `<code>${esc(block.address)}</code>`,
+          reason: esc(block.reason || "—"),
+          expires: fmtDate(block.expiresAt),
+          status: badgeHtml(block.active ? "Active" : "Expired", block.active ? "badge-ok" : "badge"),
+          buttons: block.active ? `<button type="button" class="btn btn-sm btn-danger" data-waf-block-remove="${block.id}">Remove</button>` : "",
+        })), "Klyro WAF blocks", "No IP addresses are blocked. Use Block an address to add one.")}
+      </section>
+      <section class="card" aria-labelledby="enf-rules-title">
+        <div class="subhead"><h2 id="enf-rules-title">Fingerprint rules</h2><span class="muted small">${fmtNumber(rules.length)} shown</span></div>
+        ${tableHtml([
+          { key: "actor", label: "Actor" }, { key: "signature", label: "Composite signature" },
+          { key: "status", label: "Status" }, { key: "reason", label: "Reason" },
+        ], rules.map((rule) => ({
+          actor: esc(rule.actorHandle || rule.actorId || "—"),
+          signature: `<code class="wrap-anywhere">${esc(rule.signature || rule.ja4 || "—")}</code>`,
+          status: badgeHtml(rule.status === "active" ? "Active" : rule.status === "withheld" ? "Withheld" : "Would enforce", rule.status === "active" ? "badge-ok" : rule.status === "withheld" ? "badge-warn" : "badge-info"),
+          reason: esc(rule.reason || "—"),
+        })), "Fingerprint rules", "No actor rules yet. They appear when a confirmed rotating actor is ready to arm.")}
       </section>
       <div class="grid-2">
         <section class="card" aria-labelledby="enf-clearance-title">
@@ -2859,121 +2864,17 @@
           </dl>
           <p class="card-sub" style="margin-top:12px">${esc(edgeValidator.detail || "")}</p>
         </section>
-      </div>
-      <section class="card" aria-labelledby="enf-plan-title">
-        <h2 id="enf-plan-title">Workspace plan</h2>
-        <p class="card-sub">Saving an enabled Response Action that has actions requires a paid plan or an active trial. On Free the API answers <code>402 upgrade_required</code>. Disabled rules can still be drafted, edited, and deleted.</p>
-        <form id="enf-plan-form" class="search-row">
-          <div class="field" style="margin:0;min-width:200px"><label for="enf-plan-select">Plan</label><select id="enf-plan-select" name="plan">${options(plans.map((item) => [item.value, item.label]), data.plan || "trial")}</select></div>
-          <button type="submit" class="btn btn-primary btn-sm">Save plan</button>
-        </form>
-        <p class="card-sub" style="margin-top:10px;margin-bottom:0">${esc((plans.find((item) => item.value === data.plan) || {}).note || "")}</p>
-      </section>
-      <section class="card" aria-labelledby="enf-rules-title">
-        <div class="subhead"><h2 id="enf-rules-title">Managed fingerprint rules</h2><span class="muted small">${fmtNumber(rules.length)} shown</span></div>
-        ${tableHtml([
-          { key: "integration", label: "WAF" }, { key: "actor", label: "Actor" }, { key: "signature", label: "Composite signature" },
-          { key: "status", label: "Status" }, { key: "reason", label: "Reason" },
-        ], rules.map((rule) => ({
-          integration: esc(rule.integrationName || "—"),
-          actor: esc(rule.actorHandle || rule.actorId || "—"),
-          signature: `<code class="wrap-anywhere">${esc(rule.signature || "—")}</code>`,
-          status: badgeHtml(rule.status === "active" ? "Active" : rule.status === "withheld" ? "Withheld" : "Would enforce", rule.status === "active" ? "badge-ok" : rule.status === "withheld" ? "badge-warn" : "badge-info"),
-          reason: esc(rule.reason || "—"),
-        })), "Managed fingerprint rules", "No composite signatures yet.")}
-      </section>
-      ${bannerHtml("Cloudflare status: " + esc(cloudflare.note || ""), "info")}`;
-  }
-
-  function openWafDialog(integration) {
-    const editing = Boolean(integration);
-    const provider = (integration && integration.provider) || "aws_waf";
-    const body = `
-      <div class="field"><label for="waf-provider">Provider</label><select id="waf-provider" name="provider">${options([["aws_waf", "AWS WAF"], ["cloudflare", "Cloudflare"]], provider)}</select></div>
-      <div class="field"><label for="waf-name">Name</label><input id="waf-name" name="name" type="text" maxlength="100" required placeholder="e.g. Production WAF" value="${esc(integration ? integration.name : "")}"></div>
-      <div class="field"><label for="waf-target" id="waf-target-label">Web ACL ARN or name</label><input id="waf-target" name="target" type="text" maxlength="512" required value="${esc(integration ? integration.target : "")}"></div>
-      <div id="waf-aws-fields">
-        <div class="field-row">
-          <div class="field"><label for="waf-region">AWS region</label><input id="waf-region" name="region" type="text" maxlength="64" placeholder="us-east-1" value="${esc(integration ? integration.region || "" : "us-east-1")}"></div>
-          <div class="field"><label for="waf-scope">Scope</label><select id="waf-scope" name="scope">${options([["REGIONAL", "Regional (ALB, API Gateway, etc.)"], ["CLOUDFRONT", "CloudFront (Global)"]], integration ? integration.scope : "REGIONAL")}</select></div>
-        </div>
-      </div>
-      <div id="waf-cloudflare-fields">
-        <div class="field-row">
-          <div class="field"><label for="waf-zone-id">Zone ID</label><input id="waf-zone-id" name="zone_id" type="text" maxlength="128" value="${esc(integration ? integration.zoneId || "" : "")}"></div>
-          <div class="field"><label for="waf-account-id">Account ID</label><input id="waf-account-id" name="account_id" type="text" maxlength="128" value="${esc(integration ? integration.accountId || "" : "")}"></div>
-        </div>
-        <label class="check" style="margin-bottom:13px"><input type="checkbox" id="waf-bot-management" name="bot_management" ${integration && integration.botManagement ? "checked" : ""}><span><strong>Bot Management available</strong><span class="hint" style="display:block">Fingerprint (JA4) rules need Cloudflare Bot Management. Block IP and session clearance do not.</span></span></label>
-      </div>
-      <div class="field-row">
-        <div class="field"><label for="waf-action">IP set rule action</label><select id="waf-action" name="action">${options([["block", "Block"], ["count", "Count (Monitor only)"]], integration ? integration.action : "block")}</select><span class="hint">The managed fingerprint rule is always created with the Block action.</span></div>
-        <div class="field"><label for="waf-duration">IP block duration (hours)</label><input id="waf-duration" name="ip_block_duration_hours" type="number" min="1" max="8760" step="1" value="${integration ? integration.ipBlockDurationHours : 24}"><span class="hint">1–8760. Default 24. IP blocks expire automatically.</span></div>
       </div>`;
-    openDialog({
-      title: editing ? "Edit WAF integration" : "Add WAF integration",
-      wide: true,
-      submitLabel: editing ? "Save integration" : "Create integration",
-      body,
-      onOpen(dialog) {
-        const providerSelect = $("#waf-provider", dialog);
-        function sync() {
-          const value = providerSelect.value;
-          $("#waf-aws-fields", dialog).hidden = value !== "aws_waf";
-          $("#waf-cloudflare-fields", dialog).hidden = value !== "cloudflare";
-          $("#waf-target-label", dialog).textContent = value === "cloudflare" ? "Zone name (domain)" : "Web ACL ARN or name";
-          $("#waf-target", dialog).placeholder = value === "cloudflare" ? "example.com" : "arn:aws:wafv2:us-east-1:123456789012:regional/webacl/prod/abc";
-        }
-        providerSelect.addEventListener("change", sync);
-        sync();
-      },
-      onSubmit: async (form) => {
-        const fd = new FormData(form);
-        const picked = String(fd.get("provider") || "aws_waf");
-        const payload = {
-          provider: picked,
-          name: String(fd.get("name") || "").trim(),
-          target: String(fd.get("target") || "").trim(),
-          action: String(fd.get("action") || "block"),
-          ip_block_duration_hours: Number(fd.get("ip_block_duration_hours") || 24),
-        };
-        if (!payload.name) throw new Error("Name is required.");
-        if (!payload.target) throw new Error(picked === "cloudflare" ? "Zone name is required." : "Web ACL ARN or name is required.");
-        if (picked === "aws_waf") {
-          payload.region = String(fd.get("region") || "").trim();
-          payload.scope = String(fd.get("scope") || "REGIONAL");
-        } else {
-          payload.zone_id = String(fd.get("zone_id") || "").trim();
-          payload.account_id = String(fd.get("account_id") || "").trim();
-          payload.bot_management = Boolean(fd.get("bot_management"));
-        }
-        if (!Number.isInteger(payload.ip_block_duration_hours) || payload.ip_block_duration_hours < 1 || payload.ip_block_duration_hours > 8760) throw new Error("IP block duration must be a whole number from 1 to 8760 hours.");
-        if (editing) await api("/api/v1/admin/waf-integrations/" + integration.id, { method: "PUT", body: payload });
-        else await api("/api/v1/admin/waf-integrations", { method: "POST", body: payload });
-        notify(editing ? "WAF integration saved." : "WAF integration connected.");
-        await handleRoute();
-      },
-    });
   }
 
-  function showZoneCheckDialog(result) {
-    const checks = result.checks || {};
-    const labels = [["authenticates", "Authentication"], ["ja4Field", "JA4 field (Bot Management)"], ["plainRule", "Plain rule round-trip"]];
+  function openWafBlockDialog() {
     openDialog({
-      title: "Cloudflare zone check",
+      title: "Block an address",
       wide: true,
-      body: `<p class="card-sub">Zone: <code>${esc(result.zone || "—")}</code>. Checked ${fmtDate(result.checkedAt)}. The check creates a harmless canary rule, deletes it, and reports each result separately.</p>
-        <div class="records">${labels.map(([key, label]) => { const check = checks[key] || {}; return `<div class="record"><strong>${esc(label)} ${badgeHtml(check.ok ? "Pass" : "Fail", check.ok ? "badge-ok" : "badge-danger")}</strong><span class="muted small">${esc(check.detail || "")}</span></div>`; }).join("")}</div>`,
-    });
-  }
-
-  function openWafBlocksDialog(integration) {
-    openDialog({
-      title: "Block an address on " + integration.name,
-      wide: true,
-      body: `<p class="card-sub">IP blocks in the managed set expire automatically. The default duration is ${fmtNumber(integration.ipBlockDurationHours)} hours and the IP set rule action is <strong>${esc(integration.action === "count" ? "Count" : "Block")}</strong>.</p>
+      body: `<p class="card-sub">Klyro WAF refuses requests from a blocked address with HTTP 403. Manual blocks apply in Monitor and Enforce mode. Blocks expire automatically.</p>
         <div class="search-row" style="align-items:flex-end">
           <div class="field" style="flex:1 1 220px;margin:0"><label for="waf-block-address">IP address</label><input id="waf-block-address" type="text" maxlength="45" placeholder="203.0.113.7"></div>
-          <div class="field" style="flex:0 1 130px;margin:0"><label for="waf-block-duration">Hours</label><input id="waf-block-duration" type="number" min="1" max="8760" step="1" value="${integration.ipBlockDurationHours}"></div>
+          <div class="field" style="flex:0 1 130px;margin:0"><label for="waf-block-duration">Hours</label><input id="waf-block-duration" type="number" min="1" max="8760" step="1" value="24"></div>
         </div>
         <div class="field" style="margin-top:10px"><label for="waf-block-reason">Reason</label><input id="waf-block-reason" type="text" maxlength="200" placeholder="Optional note"></div>
         <button type="button" class="btn btn-primary btn-sm" id="waf-block-submit">Block address</button>
@@ -2982,7 +2883,7 @@
         const list = $("#waf-blocks-list", dialog);
         async function load() {
           try {
-            const data = await api("/api/v1/admin/waf-integrations/" + integration.id + "/blocks");
+            const data = await api("/api/v1/admin/waf-blocks");
             if (!list.isConnected) return;
             const blocks = Array.isArray(data.blocks) ? data.blocks : [];
             list.innerHTML = tableHtml([
@@ -2994,12 +2895,13 @@
               expires: fmtDate(block.expiresAt),
               status: badgeHtml(block.active ? "Active" : "Expired", block.active ? "badge-ok" : "badge"),
               buttons: block.active ? `<button type="button" class="btn btn-sm btn-danger" data-waf-block-remove="${block.id}">Remove</button>` : "",
-            })), "IP blocks", "No IP addresses are blocked on this integration.");
+            })), "IP blocks", "No IP addresses are blocked.");
             $$("[data-waf-block-remove]", list).forEach((button) => button.addEventListener("click", async () => {
               try {
                 await api("/api/v1/admin/waf-blocks/" + Number(button.dataset.wafBlockRemove), { method: "DELETE" });
                 notify("IP block removed.");
                 await load();
+                await handleRoute();
               } catch (error) { notify(error.message || "Could not remove IP block.", "error"); }
             }));
           } catch (error) {
@@ -3013,7 +2915,7 @@
           if (!address) { notify("Enter an IP address.", "error"); return; }
           if (!Number.isInteger(hours) || hours < 1 || hours > 8760) { notify("Duration must be a whole number from 1 to 8760 hours.", "error"); return; }
           try {
-            await api("/api/v1/admin/waf-integrations/" + integration.id + "/blocks", { method: "POST", body: { address, duration_hours: hours, reason } });
+            await api("/api/v1/admin/waf-blocks", { method: "POST", body: { address, duration_hours: hours, reason } });
             notify("Address blocked.");
             $("#waf-block-address", dialog).value = "";
             $("#waf-block-reason", dialog).value = "";
@@ -3051,7 +2953,7 @@
 
   async function renderEnforcement(view, route, seq) {
     const tab = route.tab || "overview";
-    view.innerHTML = pageHead("Enforcement", "When a trigger condition is met, Klyro runs the actions you configured: block actions at your WAF, send a webhook, or email your team.", `<button type="button" class="btn btn-ghost" id="refresh-enforcement">Refresh</button>`) +
+    view.innerHTML = pageHead("Enforcement", "When a trigger condition is met, Klyro runs the actions you configured: block addresses or actors at Klyro WAF, send a webhook, or email your team.", `<button type="button" class="btn btn-ghost" id="refresh-enforcement">Refresh</button>`) +
       enforcementTabsHtml(tab) + `<div id="enf-body"><p class="muted" style="padding:20px 0">Loading enforcement…</p></div>`;
     $("#refresh-enforcement", view)?.addEventListener("click", () => handleRoute());
     const body = $("#enf-body", view);
@@ -3157,10 +3059,7 @@
 
   async function renderEnforcementActions(body) {
     const params = new URLSearchParams(location.search);
-    const [data, waf] = await Promise.all([
-      api("/api/v1/admin/response-actions"),
-      api("/api/v1/admin/waf-integrations"),
-    ]);
+    const data = await api("/api/v1/admin/response-actions");
     if (!body.isConnected) return;
     const context = { trigger: "", threshold: 80, label: "" };
     if (params.get("from") === "detection") {
@@ -3172,10 +3071,10 @@
       context.trigger = "confirmed_rotating_actor";
       context.label = `Opened from actor ${params.get("handle") || params.get("actor") || ""}. The trigger preselects A confirmed rotating actor, which is the one trigger safe for fingerprint blocking. Everything is editable before you save.`;
     }
-    body.innerHTML = enforcementActionsHtml(data, context, data.plan);
+    body.innerHTML = enforcementActionsHtml(data, context);
     const actions = Array.isArray(data.actions) ? data.actions : [];
     const byId = new Map(actions.map((item) => [Number(item.id), item]));
-    const editorOptions = { context, wafConnected: Boolean(data.wafConnected), plan: data.plan };
+    const editorOptions = { context };
     $("#new-response-action", body)?.addEventListener("click", () => openResponseActionDialog(editorOptions));
     $$("[data-action-op]", body).forEach((button) => button.addEventListener("click", async () => {
       const action = byId.get(Number(button.dataset.id));
@@ -3204,41 +3103,15 @@
   }
 
   function bindEnforcementSetup(body, data) {
-    const integrations = (data.waf && Array.isArray(data.waf.integrations)) ? data.waf.integrations : [];
-    const byId = new Map(integrations.map((item) => [Number(item.id), item]));
+    void data;
     $$("[data-copy-value]", body).forEach((button) => button.addEventListener("click", () => copyText(button.dataset.copyValue)));
-    $("#new-waf-integration", body)?.addEventListener("click", () => openWafDialog(null));
-    $("#enf-plan-form", body)?.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const plan = String(new FormData(event.currentTarget).get("plan") || "trial");
-      try { await api("/api/v1/admin/enforcement/plan", { method: "PUT", body: { plan } }); notify("Workspace plan saved."); await handleRoute(); }
-      catch (error) { notify(error.message || "Could not save plan.", "error"); }
-    });
-    $$("[data-waf-op]", body).forEach((button) => button.addEventListener("click", async () => {
-      const integration = byId.get(Number(button.dataset.id));
-      if (!integration) return;
-      const op = button.dataset.wafOp;
-      if (op === "edit") { openWafDialog(integration); return; }
-      if (op === "manage") { openWafBlocksDialog(integration); return; }
-      if (op === "test") {
-        try {
-          const result = await api("/api/v1/admin/waf-integrations/" + integration.id + "/test", { method: "POST", body: {} });
-          notify((result.test && result.test.detail) || "Test passed.");
-          await handleRoute();
-        } catch (error) { notify(error.message || "WAF test failed.", "error"); }
-        return;
-      }
-      if (op === "zone-check") {
-        try {
-          const result = await api("/api/v1/admin/waf-integrations/" + integration.id + "/zone-check", { method: "POST", body: {} });
-          showZoneCheckDialog(result);
-        } catch (error) { notify(error.message || "Zone check failed.", "error"); }
-        return;
-      }
-      const ok = await confirmDialog({ title: "Remove WAF integration?", message: `Remove "${integration.name}"? Its managed IP blocks and fingerprint rules are removed. Block actions need another connected WAF.`, confirmLabel: "Remove integration", danger: true });
-      if (!ok) return;
-      try { await api("/api/v1/admin/waf-integrations/" + integration.id, { method: "DELETE" }); notify("WAF integration removed."); await handleRoute(); }
-      catch (error) { notify(error.message || "Could not remove integration.", "error"); }
+    $("#new-waf-block", body)?.addEventListener("click", () => openWafBlockDialog());
+    $$("[data-waf-block-remove]", body).forEach((button) => button.addEventListener("click", async () => {
+      try {
+        await api("/api/v1/admin/waf-blocks/" + Number(button.dataset.wafBlockRemove), { method: "DELETE" });
+        notify("IP block removed.");
+        await handleRoute();
+      } catch (error) { notify(error.message || "Could not remove IP block.", "error"); }
     }));
   }
 
@@ -3266,7 +3139,7 @@
     $$("[data-restore-audit]", body).forEach((button) => button.addEventListener("click", async () => {
       const ok = await confirmDialog({
         title: "Restore this configuration?",
-        message: "Restore the mode, scoped routes with their trust grades, and the verified crawler allowlist from before this change? Signing keys, machine credentials, WAF connections, and the deny-list are not restored. Restoring is itself undoable.",
+        message: "Restore the mode, scoped routes with their trust grades, and the verified crawler allowlist from before this change? Signing keys, machine credentials, WAF blocks, and the deny-list are not restored. Restoring is itself undoable.",
         confirmLabel: "Restore configuration",
       });
       if (!ok) return;

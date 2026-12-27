@@ -1149,7 +1149,7 @@ void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMute
                              {"history", "/api/v1/admin/enforcement/history"}}},
             {"responseActions", {{"list", "/api/v1/admin/response-actions"},
                                   {"runs", "/api/v1/admin/response-actions/runs"}}},
-            {"wafIntegrations", "/api/v1/admin/waf-integrations"},
+            {"wafBlocks", "/api/v1/admin/waf-blocks"},
             {"actors", "/api/v1/admin/actors"},
             {"decoys", {{"list", "/api/v1/admin/decoys"},
                         {"create", "/api/v1/admin/decoys"},
@@ -3458,7 +3458,6 @@ void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMute
 
     if (path.rfind("/api/v1/admin/response-actions", 0) == 0 ||
         path.rfind("/api/v1/admin/enforcement", 0) == 0 ||
-        path.rfind("/api/v1/admin/waf-integrations", 0) == 0 ||
         path.rfind("/api/v1/admin/waf-blocks", 0) == 0 ||
         path == "/api/v1/admin/actors" ||
         path.rfind("/api/v1/admin/actors/", 0) == 0)
@@ -3495,16 +3494,6 @@ void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMute
             if (result.status == 200)
                 Audit(db, auth.id, "update_enforcement_mode", "enforcement_state", 1,
                       result.body.value("mode", std::string()));
-            send(result);
-            return;
-        }
-        if (method == "PUT" && path == "/api/v1/admin/enforcement/plan")
-        {
-            const ResponseActions::ApiResult result =
-                ResponseActions::SetPlan(db, ReadBody(request), auth.id);
-            if (result.status == 200)
-                Audit(db, auth.id, "update_enforcement_plan", "enforcement_state", 1,
-                      result.body.value("plan", std::string()));
             send(result);
             return;
         }
@@ -3649,95 +3638,20 @@ void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMute
             send(result);
             return;
         }
-        if (method == "GET" && path == "/api/v1/admin/waf-integrations")
-        {
-            send(ResponseActions::ListIntegrations(db));
-            return;
-        }
-        if (method == "POST" && path == "/api/v1/admin/waf-integrations")
-        {
-            const ResponseActions::ApiResult result =
-                ResponseActions::CreateIntegration(db, ReadBody(request), auth.id);
-            if (result.status == 201)
-                Audit(db, auth.id, "create_waf_integration", "waf_integration",
-                      result.body.value("id", 0LL),
-                      result.body.value("name", std::string()));
-            send(result);
-            return;
-        }
-        if (path.rfind("/api/v1/admin/waf-integrations/", 0) == 0)
-        {
-            const std::string rest =
-                path.substr(std::string("/api/v1/admin/waf-integrations/").size());
-            const size_t slash = rest.find('/');
-            const std::string idText = slash == std::string::npos ? rest : rest.substr(0, slash);
-            const std::string tail = slash == std::string::npos ? std::string() : rest.substr(slash);
-            std::int64_t integrationId = 0;
-            if (Decoys::ParseId(idText, integrationId))
-            {
-                if (tail.empty() && (method == "PUT" || method == "PATCH"))
-                {
-                    const ResponseActions::ApiResult result = ResponseActions::UpdateIntegration(
-                        db, integrationId, ReadBody(request), auth.id);
-                    if (result.status == 200)
-                        Audit(db, auth.id, "update_waf_integration", "waf_integration",
-                              integrationId, "");
-                    send(result);
-                    return;
-                }
-                if (tail.empty() && method == "DELETE")
-                {
-                    const ResponseActions::ApiResult result =
-                        ResponseActions::DeleteIntegration(db, integrationId, auth.id);
-                    if (result.status == 200)
-                        Audit(db, auth.id, "delete_waf_integration", "waf_integration",
-                              integrationId, "");
-                    send(result);
-                    return;
-                }
-                if (tail == "/test" && method == "POST")
-                {
-                    const ResponseActions::ApiResult result =
-                        ResponseActions::TestIntegration(db, integrationId, auth.id);
-                    if (result.status == 200)
-                        Audit(db, auth.id, "test_waf_integration", "waf_integration",
-                              integrationId, "");
-                    send(result);
-                    return;
-                }
-                if (tail == "/zone-check" && method == "POST")
-                {
-                    const ResponseActions::ApiResult result =
-                        ResponseActions::ZoneCheck(db, integrationId, auth.id);
-                    if (result.status == 200)
-                        Audit(db, auth.id, "zone_check_waf_integration", "waf_integration",
-                              integrationId, "");
-                    send(result);
-                    return;
-                }
-                if (tail == "/blocks" && method == "GET")
-                {
-                    send(ResponseActions::ListBlocks(db, integrationId));
-                    return;
-                }
-                if (tail == "/blocks" && method == "POST")
-                {
-                    const ResponseActions::ApiResult result = ResponseActions::BlockAddress(
-                        db, integrationId, ReadBody(request), auth.id);
-                    if (result.status == 201)
-                        Audit(db, auth.id, "block_waf_address", "waf_ip_block",
-                              result.body.value("id", 0LL),
-                              result.body.value("address", std::string()));
-                    send(result);
-                    return;
-                }
-            }
-            Error(response, 404, "Not found");
-            return;
-        }
         if (method == "GET" && path == "/api/v1/admin/waf-blocks")
         {
-            send(ResponseActions::ListBlocks(db, 0));
+            send(ResponseActions::ListBlocks(db));
+            return;
+        }
+        if (method == "POST" && path == "/api/v1/admin/waf-blocks")
+        {
+            const ResponseActions::ApiResult result =
+                ResponseActions::BlockAddress(db, ReadBody(request), auth.id);
+            if (result.status == 201)
+                Audit(db, auth.id, "block_waf_address", "waf_ip_block",
+                      result.body.value("id", 0LL),
+                      result.body.value("address", std::string()));
+            send(result);
             return;
         }
         if (const auto blockId = PathId(path, R"(/api/v1/admin/waf-blocks/([0-9]+))");
@@ -4413,8 +4327,18 @@ int RunApiServer(const std::string& host, int port,
         std::lock_guard<std::mutex> lock(databaseMutex);
         try
         {
-            const std::string ipHash =
-                EdgeIpHash(deviceIdHmacSecret, ClientAddress(request));
+            const std::string clientIp = ClientAddress(request);
+            const std::string ipHash = EdgeIpHash(deviceIdHmacSecret, clientIp);
+            std::string wafReason;
+            if (ResponseActions::WafBlockReason(database, clientIp, ipHash,
+                                                request.get_header_value("User-Agent"),
+                                                wafReason))
+            {
+                Respond(response, 403,
+                        Json{{"error", "Blocked by Klyro WAF"},
+                             {"code", "waf_blocked"}, {"reason", wafReason}});
+                return;
+            }
             if (Decoys::Serve(database, request, response, ipHash, decoyRuntime))
                 return;
             if (EdgeSensor::Observe(database, request, response, ipHash,

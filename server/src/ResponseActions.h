@@ -34,17 +34,8 @@ ApiResult UpdateAction(Database& db, std::int64_t id, const nlohmann::json& body
 ApiResult DeleteAction(Database& db, std::int64_t id, std::int64_t adminId);
 
 ApiResult Setup(Database& db);
-ApiResult SetPlan(Database& db, const nlohmann::json& body, std::int64_t adminId);
-ApiResult ListIntegrations(Database& db);
-ApiResult CreateIntegration(Database& db, const nlohmann::json& body, std::int64_t adminId);
-ApiResult UpdateIntegration(Database& db, std::int64_t id, const nlohmann::json& body,
-                             std::int64_t adminId);
-ApiResult DeleteIntegration(Database& db, std::int64_t id, std::int64_t adminId);
-ApiResult TestIntegration(Database& db, std::int64_t id, std::int64_t adminId);
-ApiResult ZoneCheck(Database& db, std::int64_t id, std::int64_t adminId);
-ApiResult ListBlocks(Database& db, std::int64_t integrationId);
-ApiResult BlockAddress(Database& db, std::int64_t integrationId,
-                       const nlohmann::json& body, std::int64_t adminId);
+ApiResult ListBlocks(Database& db);
+ApiResult BlockAddress(Database& db, const nlohmann::json& body, std::int64_t adminId);
 ApiResult DeleteBlock(Database& db, std::int64_t blockId, std::int64_t adminId);
 
 ApiResult Policy(Database& db);
@@ -65,6 +56,8 @@ ApiResult GetActor(Database& db, const std::string& actorId);
 
 std::string RequiredTrustForPath(Database& db, const std::string& path);
 bool ValidateMachineToken(Database& db, const std::string& token);
+bool WafBlockReason(Database& db, const std::string& clientIp, const std::string& ipHash,
+                    const std::string& userAgent, std::string& reason);
 
 void RunWorker(Database& db, std::mutex& dbMutex, std::atomic<bool>& stop);
 }

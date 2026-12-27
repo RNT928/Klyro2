@@ -16,8 +16,8 @@ webhook, or email your team. The admin console shows this feature under
 
 | Action | Field | Notes |
 |---|---|---|
-| Block actor at WAF | `block_actor` | Rotating-actor trigger only. Needs a connected WAF. |
-| Block IP | `block_ip` | Needs a connected WAF. On the rotating-actor trigger it covers each address of the actor. |
+| Block actor at WAF | `block_actor` | Rotating-actor trigger only. Creates a Klyro WAF actor rule. |
+| Block IP | `block_ip` | Creates a Klyro WAF IP block. On the rotating-actor trigger it covers each address of the actor. |
 | Webhook | `webhook` | `https://` URL. Klyro signs each request with HMAC-SHA256. |
 | Email | `email` | Rotating-actor trigger only. Recorded in the local email outbox. |
 
@@ -26,36 +26,38 @@ or more actions. The API validates these rules:
 
 - `block_actor` and `email` are refused on triggers other than
   `confirmed_rotating_actor`.
-- `block_actor` and `block_ip` are refused while no WAF integration exists.
+- Block actions need no external WAF. Klyro applies them with its built-in WAF.
 - Webhook URLs must use `https://` and a public host. Loopback, private, and
   local hosts are refused. Set `KLYRO_WEBHOOK_ALLOW_PRIVATE=1` to allow `http://`
   and private hosts for local tests.
 - At least one action is required.
-- On the `free` plan, saving an enabled action returns
-  `402 {"error":"upgrade_required",...}`. Disabled rules can be created,
-  edited, and deleted.
+- There are no plans. Every enabled action can be saved.
 
 ## Safety defaults
 
-- **Automatic WAF changes stay withheld.** Automatic `block_actor` and
-  `block_ip` runs are stored with outcome `withheld` and are never pushed to a
-  WAF. Manual IP blocks made on the Setup tab work.
-- **Monitor mode pushes nothing.** In Monitor mode, Cloudflare composite
-  signatures are stored with status `would_enforce`.
-- **Composite signatures deploy only when all conditions hold.** Mode is
-  `enforce`, the plan is `trial` or `pro`, a Cloudflare integration has Bot
-  Management enabled, and the actor has a dominant network group. Then the rule
-  status is `active`. Otherwise the status is `withheld`, with a reason.
+- **Klyro WAF is built in.** Klyro stores IP blocks and actor fingerprint rules
+  in its own database and checks every request against them. It does not call
+  AWS, Cloudflare, or any other WAF API.
+- **Manual IP blocks always apply.** A manual block refuses matching requests
+  with HTTP 403 and code `waf_blocked` in both Monitor and Enforce mode until it
+  expires.
+- **Monitor mode blocks nothing automatically.** In Monitor mode, automatic
+  `block_actor` and `block_ip` runs are recorded with outcome `withheld`, and
+  fingerprint rules have status `would_enforce`.
+- **Enforce mode applies blocks and rules.** Automatic `block_ip` runs add the
+  detection's keyed IP hash to the block list for 24 hours and record outcome
+  `applied`. `block_actor` and ready confirmed rotating actors create an active
+  actor rule with status `active`. Every request from a blocked address or with
+  a matching actor fingerprint is refused with HTTP 403 and reason `ip_block` or
+  `actor_rule`.
 - **Emails are recorded, not sent.** No mail transport is configured. Each
   email run has outcome `recorded` and a row in `email_outbox`.
 
 Map modes:
 
-- `monitor` (default): record signals, push nothing.
-- `enforce`: activate the clearance gate on token-enforced routes and allow
-  eligible composite signatures to deploy.
-
-Plans are `free`, `trial` (default), and `pro`.
+- `monitor` (default): record signals, apply manual IP blocks only.
+- `enforce`: activate the clearance gate on token-enforced routes and apply
+  Klyro WAF IP blocks and actor rules.
 
 ## Webhook payloads and headers
 
@@ -99,31 +101,32 @@ A webhook secret is generated per action. The API returns `webhook_secret` once
 when an action is created or when its webhook URL changes. List and get calls
 do not include it.
 
-## WAF integrations
+## Klyro WAF
 
-Klyro supports `aws_waf` and `cloudflare` integrations. Klyro stores managed IP
-sets, IP blocks, and fingerprint rules in its own enforcement ledger. It does
-not call AWS or Cloudflare APIs.
+Klyro WAF is the built-in web application firewall. It needs no provider
+account, key, or external connection. Each request is checked against Klyro WAF
+before other routes run. A blocked request gets HTTP 403:
 
-Fields:
+```json
+{"error":"Blocked by Klyro WAF","code":"waf_blocked","reason":"ip_block"}
+```
 
-- `name`, `target`
-- AWS WAF: `region`, `scope` (`REGIONAL` or `CLOUDFRONT`)
-- Cloudflare: `zone_id`, `account_id`, `bot_management`
-- `action`: `block` or `count` for the IP set rule
-- `ip_block_duration_hours`: 1–8760, default 24
+`reason` is `ip_block` or `actor_rule`.
 
-Checks and blocks:
-
-- `POST /api/v1/admin/waf-integrations/:id/test` marks the integration as
-  tested (`testStatus: passed`).
-- `POST /api/v1/admin/waf-integrations/:id/zone-check` (Cloudflare only)
-  returns `checks.authenticates`, `checks.ja4Field` (passes only with Bot
-  Management), and `checks.plainRule`, plus `supported.blockIp` and
-  `supported.blockActor`.
-- Manual IP blocks accept a valid IPv4 or IPv6 address and expire after the
-  given hours. The managed IP set holds at most 10,000 addresses. Expired
-  blocks are removed by the background worker.
+- **IP blocks** match the client address or its keyed IP hash. Automatic blocks
+  store the keyed IP hash. Manual blocks accept a valid IPv4 or IPv6 address and
+  expire after the given hours (1–8760, default 24). The block list holds at
+  most 10,000 active addresses. Expired blocks are removed by the background
+  worker.
+- **Actor rules** match the actor id derived from the request user agent and
+  keyed IP hash. Rules have status `active` in Enforce mode and `would_enforce`
+  in Monitor mode.
+- `GET /api/v1/admin/waf-blocks` lists IP blocks.
+- `POST /api/v1/admin/waf-blocks` adds a manual block with `address`,
+  `duration_hours`, and `reason`.
+- `DELETE /api/v1/admin/waf-blocks/:id` removes a block.
+- `GET /api/v1/admin/enforcement/setup` returns the WAF mode, active block
+  count, block list, and fingerprint rules.
 
 ## Actors
 
@@ -167,14 +170,14 @@ tokens.
 ## History and restore
 
 The History tab reads `enforcement_audit`. Kinds are `mode`, `response_action`,
-`waf`, `waf_block`, `route`, `allowlist`, `machine_token`, `plan`, and
-`restore`. Periods are `24h`, `7d`, and `30d`.
+`waf`, `waf_block`, `route`, `allowlist`, `machine_token`, and `restore`.
+Periods are `24h`, `7d`, and `30d`.
 
 A history entry is restorable when it stores a policy snapshot. Restore puts
 back the mode, the scoped routes with their trust grades, and the verified
 crawler allowlist from before that change. Restore does not change signing keys,
-machine credentials, WAF connections, or the deny-list. Restore adds its own
-`restore` entry, so the restore can be undone.
+machine credentials, WAF blocks, or the deny-list. Restore adds its own `restore`
+entry, so the restore can be undone.
 
 ## Admin API routes
 
@@ -183,10 +186,9 @@ Requests without a token get `401`; non-admin users get `403`.
 
 | Route | Method | Purpose |
 |---|---|---|
-| `/api/v1/admin/enforcement` | GET | Overview: mode, plan, counts, readiness, queue, composite rules |
+| `/api/v1/admin/enforcement` | GET | Overview: mode, WAF status, counts, readiness, queue, composite rules |
 | `/api/v1/admin/enforcement/mode` | GET, PUT, POST, PATCH | Read or set mode (`monitor` or `enforce`) |
-| `/api/v1/admin/enforcement/plan` | PUT | Set plan (`free`, `trial`, or `pro`) |
-| `/api/v1/admin/enforcement/setup` | GET | Setup data: WAFs, clearance, plan, rules |
+| `/api/v1/admin/enforcement/setup` | GET | Setup data: WAF blocks, clearance, rules |
 | `/api/v1/admin/enforcement/policy` | GET | Routes, grades, allowlist, machine tokens, unscoped paths |
 | `/api/v1/admin/enforcement/policy/allowlist` | PUT, POST | Set `agentExceptions` categories |
 | `/api/v1/admin/enforcement/routes` | POST | Add a route scope |
@@ -198,29 +200,24 @@ Requests without a token get `401`; non-admin users get `403`.
 | `/api/v1/admin/response-actions` | GET, POST | List or create response actions |
 | `/api/v1/admin/response-actions/:id` | GET, PUT, PATCH, DELETE | Read, update, or delete one response action |
 | `/api/v1/admin/response-actions/runs` | GET | Runs with `outcome`, `trigger`, and `limit` |
-| `/api/v1/admin/waf-integrations` | GET, POST | List or create WAF integrations |
-| `/api/v1/admin/waf-integrations/:id` | PUT, PATCH, DELETE | Update or remove a WAF integration |
-| `/api/v1/admin/waf-integrations/:id/test` | POST | Test an integration |
-| `/api/v1/admin/waf-integrations/:id/zone-check` | POST | Cloudflare zone check |
-| `/api/v1/admin/waf-integrations/:id/blocks` | GET, POST | List or add manual IP blocks |
-| `/api/v1/admin/waf-blocks` | GET | List IP blocks across integrations |
+| `/api/v1/admin/waf-blocks` | GET, POST | List IP blocks or add a manual IP block |
 | `/api/v1/admin/waf-blocks/:id` | DELETE | Remove an IP block |
 | `/api/v1/admin/actors` | GET | Actors with `slice` (`all`, `returning`, `rotating`, `ready`, `armed`) |
 | `/api/v1/admin/actors/:id` | GET | Actor detail with footprints, user agents, and recent detections |
 
 ## Admin console
 
-- **Enforcement > Overview**: mode form, tiles, readiness checks, Cloudflare
+- **Enforcement > Overview**: mode form, tiles, readiness checks, Klyro WAF
   status, composite signatures, and the decision queue.
 - **Enforcement > Policy**: token-enforced routes, unscoped paths, verified
   crawler allowlist, and machine service tokens.
 - **Enforcement > Actions**: Response Actions list and editor. The editor
-  disables actions that do not fit the chosen trigger or a missing WAF. When
-  opened from a detection or an actor, the trigger and score threshold are
-  preselected and remain editable.
-- **Enforcement > Setup**: WAF integrations with test, zone check, manual IP
-  block dialog, clearance token details, edge validator status, workspace plan,
-  and managed fingerprint rules.
+  disables actions that do not fit the chosen trigger. When opened from a
+  detection or an actor, the trigger and score threshold are preselected and
+  remain editable.
+- **Enforcement > Setup**: Klyro WAF block list with the Block an address
+  dialog, clearance token details, edge validator status, and fingerprint
+  rules.
 - **Enforcement > History**: filters, restore button, and undo.
 - **Actors**: list with slices and counts. Actor detail shows the cross-IP
   footprint, user agents, recent detections, and a **Respond to actors like
@@ -230,11 +227,9 @@ Requests without a token get `401`; non-admin users get `403`.
 
 ## Limitations
 
-- Klyro keeps WAF changes in a local ledger. It does not push rules or IP blocks
-  to AWS WAF or Cloudflare.
+- Klyro WAF runs inside Klyro. It is not an external provider and does not
+  replace a network-level firewall.
 - Klyro stores keyed IP hashes, not raw IP addresses. ASN data is not available.
 - No email transport is configured; email is recorded in the outbox only.
-- Automatic WAF blocking is withheld by design until the scorer calibration gate
-  is removed.
 - No attestation provider is configured, so the `attested_human` grade refuses
   everyone.

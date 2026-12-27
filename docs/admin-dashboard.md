@@ -27,7 +27,7 @@ an asset returns `admin.html`, so direct links and refreshes work.
 | `/admin/enforcement` | Enforcement overview |
 | `/admin/enforcement/policy` | Token-enforced routes, allowlist, and machine tokens |
 | `/admin/enforcement/actions` | Response Actions list and editor |
-| `/admin/enforcement/setup` | WAF integrations, clearance setup, edge validator, and plan |
+| `/admin/enforcement/setup` | Klyro WAF blocks, clearance setup, edge validator, and rules |
 | `/admin/enforcement/history` | Enforcement change history and restore |
 | `/admin/response-actions` | Forwards to `/admin/enforcement/actions` |
 | `/admin/actors` | Actors list with slices and counts |
@@ -301,17 +301,16 @@ goes to Policy, `?tab=activity` to Overview, `?tab=integrations` to Setup, and
 `?tab=approval` to Actions.
 
 - **Overview** sets Monitor or Enforce mode, shows tiles, readiness checks,
-  Cloudflare status, composite signatures, and the decision queue.
+  Klyro WAF status, composite signatures, and the decision queue.
 - **Policy** adds, changes, and deletes token-enforced routes with a minimum
   trust grade, lists unscoped paths, edits the verified crawler allowlist, and
   creates or revokes machine service tokens. New tokens are shown once.
 - **Actions** lists Response Actions, toggles them, deletes them, and opens the
-  editor. The editor disables actions that do not fit the chosen trigger or a
-  missing WAF. The webhook signing secret is shown once after save.
-- **Setup** adds, edits, tests, and removes AWS WAF or Cloudflare integrations,
-  runs the Cloudflare zone check, blocks or removes manual IP addresses, shows
-  clearance token details and edge validator status, and changes the workspace
-  plan.
+  editor. The editor disables actions that do not fit the chosen trigger. The
+  webhook signing secret is shown once after save.
+- **Setup** shows and edits the built-in Klyro WAF: mode, active IP blocks, the
+  Block an address dialog, fingerprint rules, clearance token details, and edge
+  validator status.
 - **History** filters changes by kind and period and restores a stored policy
   snapshot. Restore can be undone from the new history entry.
 
