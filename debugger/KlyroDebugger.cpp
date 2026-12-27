@@ -612,13 +612,17 @@ void ReaderMain(HANDLE pipe, unsigned long long generation)
 
     std::string line;
     std::string nonce;
+    std::string challengeError;
     if (readLine(line))
     {
         try
         {
             const nlohmann::json challenge = nlohmann::json::parse(line);
-            if (challenge.value("type", std::string()) == "challenge")
+            const std::string type = challenge.value("type", std::string());
+            if (type == "challenge")
                 nonce = challenge.value("nonce", std::string());
+            else if (type == "error")
+                challengeError = challenge.value("message", std::string());
         }
         catch (...)
         {
@@ -627,7 +631,11 @@ void ReaderMain(HANDLE pipe, unsigned long long generation)
     if (nonce.empty())
     {
         if (!g_readerStop.load())
-            QueueLocalNote(generation, "The client did not answer with a debug challenge.", 1);
+            QueueLocalNote(generation,
+                challengeError.empty()
+                    ? "The client did not answer with a debug challenge."
+                    : challengeError,
+                1);
         QueueIncoming(generation, nlohmann::json{{"type", "disconnected"}});
         return;
     }

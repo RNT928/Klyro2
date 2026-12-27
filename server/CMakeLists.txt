@@ -27,6 +27,7 @@ add_executable(klyro-backend
     src/EdgeSensor.cpp
     src/ResponseActions.cpp
     src/Roles.cpp
+    src/SelfUpdate.cpp
 )
 target_include_directories(klyro-backend PRIVATE src)
 target_link_libraries(klyro-backend
