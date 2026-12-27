@@ -4,6 +4,7 @@ import hmac
 import http.client
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -404,6 +405,8 @@ with socket.socket() as sock:
 base = "http://127.0.0.1:" + str(port)
 
 with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
+    served_web = os.path.join(data_dir, "web")
+    shutil.copytree(web_directory, served_web)
     environment = os.environ.copy()
     environment.pop("KLYRO_PORT", None)
     environment["PORT"] = str(port)
@@ -417,7 +420,7 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
             "--database", os.path.join(data_dir, "test.sqlite"),
             "--migrations", migrations,
             "--asset-directory", os.path.join(data_dir, "assets"),
-            "--web-directory", web_directory,
+            "--web-directory", served_web,
             "--public-base-url", "https://klyro.test",
         ],
         stdout=subprocess.DEVNULL,
@@ -493,27 +496,29 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         assert status == 200, status
 
         for username in ("first_player", "second_player"):
-            status, _ = request(
+            status, payload = request(
                 base, "/api/v1/auth/signup", "POST",
                 {"username": username, "password": "test-password-123"},
             )
-            assert status == 201, (status, username)
+            assert status == 201, (status, username, payload)
 
         tokens = []
         user_ids = []
-        for username in ("first_player", "second_player"):
+        for username, expected_role in (("first_player", "admin"),
+                                        ("second_player", "user")):
             status, payload = request(
                 base, "/api/v1/auth/login", "POST",
                 {"username": username, "password": "test-password-123"},
             )
             assert status == 200 and payload.get("token"), (status, payload)
+            assert payload["role"] == expected_role, (username, payload)
             tokens.append(payload["token"])
             user_ids.append(payload["id"])
 
         bot_session = "smokeBotSession0001"
-        status, payload = request(base, "/api/v1/admin/bot/detections", token=tokens[0])
+        status, payload = request(base, "/api/v1/admin/bot/detections", token=tokens[1])
         assert status == 403, (status, payload)
-        status, payload = request(base, "/api/v1/admin/edge/requests", token=tokens[0])
+        status, payload = request(base, "/api/v1/admin/edge/requests", token=tokens[1])
         assert status == 403, (status, payload)
 
         status, payload = request(base, "/api/v1/bot/heartbeat", "POST", {
@@ -565,11 +570,6 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
             "flags": ["not_a_real_flag"],
         })
         assert status == 400, (status, payload)
-
-        with sqlite3.connect(os.path.join(data_dir, "test.sqlite")) as admin_db:
-            admin_db.execute(
-                "UPDATE users SET role = 'admin' WHERE username = ?", ("first_player",)
-            )
 
         status, payload = request(base, "/api/v1/admin/bot/detections", token=tokens[0])
         assert status == 200, (status, payload)
@@ -1622,6 +1622,13 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         assert "/api/v1/auth/web/login" in auth_js and "/api/v1/auth/web/signup" in auth_js, "auth script is missing web auth calls"
         assert "klyro_session" in auth_js and "KlyroCaptcha" in auth_js, "auth script is missing session or captcha wiring"
         assert "fcaptcha" not in auth_js.lower() and "webdecoy" not in auth_js.lower(), "auth script still has old branding"
+        # Web files reload from disk without a server restart.
+        reload_marker = "\n// smoke live reload marker\n"
+        with open(os.path.join(served_web, "auth.js"), "a", encoding="utf-8") as handle:
+            handle.write(reload_marker)
+        status, reloaded_js, _ = raw_request(base, "/auth.js")
+        assert status == 200 and reloaded_js.endswith(reload_marker), (status, reloaded_js[-120:])
+        assert "/api/v1/auth/web/login" in reloaded_js, "reloaded script lost its original content"
         status, widget_js, headers = raw_request(base, "/klyro-captcha.js")
         assert status == 200 and "text/javascript" in headers.get("content-type", ""), (status, headers)
         assert "KlyroCaptcha" in widget_js and "klyro_captcha_token" in widget_js, "widget script is missing its public API"

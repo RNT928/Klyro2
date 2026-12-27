@@ -68,6 +68,12 @@ cmake --build build/server --parallel
   --asset-directory data/assets --web-directory server/web
 ```
 
+The backend reads files in the web directory again when they change, so HTML,
+CSS, and JavaScript updates appear on the next request without a restart. When
+the running executable is rebuilt or replaced on disk, the server shuts down its
+workers and re-executes itself with the same arguments and environment. C++
+changes still need a build step before the server can load them.
+
 In production, terminate TLS at a reverse proxy and set `PUBLIC_BASE_URL` to
 the public HTTPS origin. Set `DEVICE_ID_HMAC_SECRET` to a private random value
 of 32-4096 characters for opt-in device reports. Do not expose the container's
@@ -385,6 +391,11 @@ Klyro features. The service listens on Railway's injected
 `PORT` (and falls back to 8080 locally). Set `PUBLIC_BASE_URL` to the Railway
 HTTPS origin. The public `server-url.txt` selects the API trusted by desktop
 clients, so protect changes to the default branch.
+
+To deploy new GHCR images on Railway without a manual step, open the service
+settings, go to **Source** → **Configure Auto Updates**, and select an update
+policy and maintenance window. Railway checks for a new image on the configured
+tag and redeploys the service. A manual redeploy picks up the new image at once.
 
 After a successful push to `main`, the C++ backend workflow publishes the image
 to GitHub Container Registry as
@@ -838,10 +849,11 @@ The backend serves the Klyro admin console at `/admin` from static files in
 `/admin/settings/api-keys`, and `/admin/settings/properties` all serve the
 console.
 
-Sign in with a Klyro account that has the `admin` role. The console calls the
-same session login API, stores the session token in `sessionStorage` for the tab,
-and sends it as a Bearer token to the admin JSON API. Non-admin accounts are
-refused. The console never accepts API keys for admin routes and stores no API
+The first user account created gets the `admin` role. Every later account gets
+the `user` role. Databases that already contain user accounts keep their
+current roles. Sign in with a Klyro account that has the `admin` role. The console calls the same session login API, stores the session
+token in `sessionStorage` for the tab, and sends it as a Bearer token to the
+admin JSON API. Non-admin accounts are refused. The console never accepts API keys for admin routes and stores no API
 key after its one-time reveal dialog.
 
 Pages cover:

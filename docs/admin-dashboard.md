@@ -43,7 +43,9 @@ The page uses the same Content Security Policy as the main site.
 ## Sign-in and sessions
 
 1. Open `/admin`.
-2. Enter a username and password for an account with the `admin` role.
+2. Enter a username and password for an account with the `admin` role. The
+   first user account that signs up gets the `admin` role automatically;
+   later accounts get the `user` role.
 3. When Klyro Captcha protection is on, complete the Klyro Captcha widget in
    the login card first. The card links to `/signup` for a new account.
 4. The page calls `POST /api/v1/auth/web/login` with the captcha token.

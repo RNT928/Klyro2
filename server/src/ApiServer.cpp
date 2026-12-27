@@ -35,6 +35,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace
@@ -422,6 +423,37 @@ std::string LoadWebPage(const std::filesystem::path& webDirectory,
     return page;
 }
 
+class WebAssets
+{
+public:
+    explicit WebAssets(std::filesystem::path directory)
+        : m_directory(std::move(directory))
+    {
+        for (const char* name : {"index.html", "compare.html", "admin.html", "admin.css",
+                                 "admin.js", "bot-detection.js", "auth.html", "auth.js",
+                                 "klyro-captcha.js"})
+            m_fallback.emplace(name, LoadWebPage(m_directory, name));
+    }
+
+    std::string Get(const std::string& fileName) const
+    {
+        try
+        {
+            return LoadWebPage(m_directory, fileName);
+        }
+        catch (const std::exception& exception)
+        {
+            std::cerr << "Web asset reload failed: " << exception.what() << '\n';
+            const auto found = m_fallback.find(fileName);
+            return found == m_fallback.end() ? std::string() : found->second;
+        }
+    }
+
+private:
+    std::filesystem::path m_directory;
+    std::map<std::string, std::string> m_fallback;
+};
+
 // Bot detection scoring. Keep this table in sync with WEIGHTS in
 // server/web/bot-detection.js.
 int BotFlagWeight(const std::string& flag)
@@ -690,13 +722,16 @@ void HandleSignup(Database& db, const httplib::Request& request, httplib::Respon
             return;
         }
     }
+    const Json userCount = db.One("SELECT COUNT(*) AS count FROM users WHERE role != 'shop'");
+    const std::string role =
+        userCount.is_null() || userCount.value("count", 0LL) == 0 ? "admin" : "user";
     const std::string salt = RandomHex(16);
     try
     {
-        db.Execute("INSERT INTO users(username, display_name, password_salt, password_hash, bio, created_at) "
-                   "VALUES(?, ?, ?, ?, '', ?)",
+        db.Execute("INSERT INTO users(username, display_name, password_salt, password_hash, bio, role, created_at) "
+                   "VALUES(?, ?, ?, ?, '', ?, ?)",
                    body["username"].get<std::string>(), displayName.get<std::string>(),
-                   salt, PasswordHash(body["password"].get<std::string>(), salt), Now());
+                   salt, PasswordHash(body["password"].get<std::string>(), salt), role, Now());
     }
     catch (const std::exception& exception)
     {
@@ -836,13 +871,7 @@ std::string EdgeIpHash(const std::string& secret, const std::string& ip)
 }
 
 void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
-                   const std::string& landingPage,
-                   const std::string& comparisonPage,
-                   const std::string& authPage, const std::string& authJs,
-                   const std::string& adminPage, const std::string& adminCss,
-                   const std::string& adminJs,
-                   const std::string& botDetectionScript,
-                   const std::string& captchaScript,
+                   const WebAssets& web,
                    const std::string& publicBaseUrl, const std::string& deviceSecret,
                    const std::string& telemetrySecret, const Decoys::Runtime& decoyRuntime,
                    Captcha::Runtime& captchaRuntime,
@@ -864,19 +893,19 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
     }
     if (method == "GET" && path == "/")
     {
-        SendHtmlPage(landingPage, response);
+        SendHtmlPage(web.Get("index.html"), response);
         return;
     }
     if (method == "GET" && path == "/compare")
     {
-        SendHtmlPage(comparisonPage, response);
+        SendHtmlPage(web.Get("compare.html"), response);
         return;
     }
     if (method == "GET" && path == "/bot-detection.js")
     {
         response.set_header("Cache-Control", "no-cache");
         response.set_header("X-Content-Type-Options", "nosniff");
-        response.set_content(botDetectionScript, "text/javascript; charset=utf-8");
+        response.set_content(web.Get("bot-detection.js"), "text/javascript; charset=utf-8");
         return;
     }
     if (method == "GET" && (path == "/klyro-captcha.js" || path == "/turnstile/v0/api.js" ||
@@ -884,19 +913,19 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
     {
         response.set_header("Cache-Control", "no-cache");
         response.set_header("X-Content-Type-Options", "nosniff");
-        response.set_content(captchaScript, "text/javascript; charset=utf-8");
+        response.set_content(web.Get("klyro-captcha.js"), "text/javascript; charset=utf-8");
         return;
     }
     if (method == "GET" && path == "/auth.js")
     {
         response.set_header("Cache-Control", "no-cache");
         response.set_header("X-Content-Type-Options", "nosniff");
-        response.set_content(authJs, "text/javascript; charset=utf-8");
+        response.set_content(web.Get("auth.js"), "text/javascript; charset=utf-8");
         return;
     }
     if (method == "GET" && (path == "/login" || path == "/signup"))
     {
-        SendHtmlPage(authPage, response);
+        SendHtmlPage(web.Get("auth.html"), response);
         return;
     }
     if (method == "GET" && (path == "/admin" || path == "/admin/" ||
@@ -906,17 +935,17 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         {
             response.set_header("Cache-Control", "no-cache");
             response.set_header("X-Content-Type-Options", "nosniff");
-            response.set_content(adminCss, "text/css; charset=utf-8");
+            response.set_content(web.Get("admin.css"), "text/css; charset=utf-8");
             return;
         }
         if (path == "/admin/assets/admin.js")
         {
             response.set_header("Cache-Control", "no-cache");
             response.set_header("X-Content-Type-Options", "nosniff");
-            response.set_content(adminJs, "text/javascript; charset=utf-8");
+            response.set_content(web.Get("admin.js"), "text/javascript; charset=utf-8");
             return;
         }
-        SendHtmlPage(adminPage, response);
+        SendHtmlPage(web.Get("admin.html"), response);
         return;
     }
     if (method == "GET" && path == "/robots.txt")
@@ -4050,18 +4079,11 @@ int RunApiServer(const std::string& host, int port,
                  const std::filesystem::path& webDirectory,
                  const std::string& publicBaseUrl,
                  const std::string& deviceIdHmacSecret,
-                 const std::string& telemetrySecret)
+                 const std::string& telemetrySecret,
+                 const std::filesystem::path& executablePath)
 {
     std::filesystem::create_directories(assetDirectory);
-    const std::string landingPage = LoadWebPage(webDirectory, "index.html");
-    const std::string comparisonPage = LoadWebPage(webDirectory, "compare.html");
-    const std::string adminPage = LoadWebPage(webDirectory, "admin.html");
-    const std::string adminCss = LoadWebPage(webDirectory, "admin.css");
-    const std::string adminJs = LoadWebPage(webDirectory, "admin.js");
-    const std::string botDetectionScript = LoadWebPage(webDirectory, "bot-detection.js");
-    const std::string authPage = LoadWebPage(webDirectory, "auth.html");
-    const std::string authJs = LoadWebPage(webDirectory, "auth.js");
-    const std::string captchaScript = LoadWebPage(webDirectory, "klyro-captcha.js");
+    const WebAssets webAssets(webDirectory);
 
     Database database(databasePath);
     database.Migrate(migrationDirectory);
@@ -4104,10 +4126,9 @@ int RunApiServer(const std::string& host, int port,
             if (EdgeSensor::Observe(database, request, response, ipHash,
                                     publicBaseUrl, telemetrySecret))
                 return;
-            HandleRequest(database, assetDirectory, landingPage, comparisonPage,
-                          authPage, authJs, adminPage, adminCss, adminJs, botDetectionScript,
-                          captchaScript, publicBaseUrl, deviceIdHmacSecret, telemetrySecret,
-                          decoyRuntime, captchaRuntime, request, response);
+            HandleRequest(database, assetDirectory, webAssets, publicBaseUrl,
+                          deviceIdHmacSecret, telemetrySecret, decoyRuntime, captchaRuntime,
+                          request, response);
         }
         catch (const std::exception& exception)
         {
@@ -4125,21 +4146,75 @@ int RunApiServer(const std::string& host, int port,
     server.Options(R"(/.*)", dispatch);
     server.new_task_queue = [] { return new httplib::ThreadPool(8); };
 
-    std::cout << "Klyro C++ API listening on " << host << ':' << port << '\n';
+    struct ExecutableStamp
+    {
+        std::filesystem::file_time_type modified{};
+        std::uintmax_t size = 0;
+    };
+    const auto executableStampOf = [](const std::filesystem::path& path)
+        -> std::optional<ExecutableStamp>
+    {
+        if (path.empty())
+            return std::nullopt;
+        std::error_code error;
+        const auto modified = std::filesystem::last_write_time(path, error);
+        if (error)
+            return std::nullopt;
+        const auto size = std::filesystem::file_size(path, error);
+        if (error)
+            return std::nullopt;
+        return ExecutableStamp{modified, size};
+    };
+    const auto initialExecutableStamp = executableStampOf(executablePath);
+    std::atomic<bool> reloadStop{false};
+    std::atomic<bool> reloadRequested{false};
+    std::thread reloadWorker;
+    if (initialExecutableStamp)
+    {
+        reloadWorker = std::thread([&, initialExecutableStamp]
+        {
+            while (!reloadStop.load())
+            {
+                for (int tick = 0; tick < 10 && !reloadStop.load(); ++tick)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (reloadStop.load())
+                    break;
+                const auto current = executableStampOf(executablePath);
+                if (current &&
+                    (current->modified != initialExecutableStamp->modified ||
+                     current->size != initialExecutableStamp->size))
+                {
+                    reloadRequested.store(true);
+                    server.stop();
+                    break;
+                }
+            }
+        });
+    }
+
+    std::cout << "Klyro C++ API listening on " << host << ':' << port << std::endl;
     const bool listening = server.listen(host.c_str(), port);
     edgeWorkerStop.store(true);
     trustWorkerStop.store(true);
     responseWorkerStop.store(true);
+    reloadStop.store(true);
     if (edgeWorker.joinable())
         edgeWorker.join();
     if (trustWorker.joinable())
         trustWorker.join();
     if (responseWorker.joinable())
         responseWorker.join();
+    if (reloadWorker.joinable())
+        reloadWorker.join();
     if (!listening)
     {
         std::cerr << "Could not bind API server on " << host << ':' << port << '\n';
         return 1;
+    }
+    if (reloadRequested.load())
+    {
+        std::cout << "Reloading Klyro C++ API after executable change" << std::endl;
+        return kApiServerReloadExitCode;
     }
     return 0;
 }
