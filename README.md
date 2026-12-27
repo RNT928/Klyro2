@@ -434,13 +434,41 @@ The Compose service uses this published image. Make the `klyro-backend` package
 public in GitHub Packages so the server and its updater can pull it without
 registry credentials.
 
-### Automatic updates on Linux
+### In-container self-update
 
-The provided systemd timer checks GHCR every five minutes and updates only the
-API service when a new `latest` image is available. The Docker daemon and Compose
-plugin must be installed. Clone the repository to `/opt/klyro`, configure the
-Compose environment in `/opt/klyro/server/.env`, then install and enable the
-timer:
+The server container updates itself from GitHub. At startup and every five
+minutes it reads
+`https://github.com/klyrox101010/Klyro/releases/download/server-latest/klyro-server-commit.txt`.
+When that commit differs from the commit in `/app/klyro-commit`, the server
+downloads `klyro-server-linux-x64.tar`, replaces its binary, website files, and
+migrations in `/app`, and reloads itself. The new migrations run during the
+reload. The C++ backend workflow builds this bundle and uploads it to the
+prerelease tagged `server-latest` on every push to `main`.
+
+The updater is on by default in Docker and Docker Compose. Set
+`KLYRO_SELF_UPDATE=0` to turn it off. These optional variables control it:
+
+- `KLYRO_UPDATE_REPOSITORY` (default `klyrox101010/Klyro`)
+- `KLYRO_UPDATE_TAG` (default `server-latest`)
+- `KLYRO_UPDATE_BASE_URL` (default `https://github.com`)
+- `KLYRO_UPDATE_INTERVAL_SECONDS` (default `300`)
+- `KLYRO_UPDATE_START_DELAY_SECONDS` (default `10`)
+- `KLYRO_UPDATE_COMMIT_FILE` (default `/app/klyro-commit` in the image)
+
+The image gives the `klyro` user ownership of `/app` so the server can replace
+these files. The update stays in the container writable layer. When the
+container is recreated from an older image, the server updates itself again on
+startup. Check logs with `docker compose logs api` for lines that start with
+`Klyro self-update:`.
+
+### Optional image updates on Linux
+
+The provided systemd timer is optional. The in-container updater works without
+it; use the timer when you also want the host to replace the Docker image. The
+timer checks GHCR every five minutes and updates only the API service when a new
+`latest` image is available. The Docker daemon and Compose plugin must be
+installed. Clone the repository to `/opt/klyro`, configure the Compose
+environment in `/opt/klyro/server/.env`, then install and enable the timer:
 
 ```bash
 sudo git clone https://github.com/klyroX101010/Klyro.git /opt/klyro

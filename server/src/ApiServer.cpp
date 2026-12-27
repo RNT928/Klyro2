@@ -9,6 +9,7 @@
 #include "EdgeSensor.h"
 #include "ResponseActions.h"
 #include "Roles.h"
+#include "SelfUpdate.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -4319,6 +4320,13 @@ int RunApiServer(const std::string& host, int port,
     {
         ResponseActions::RunWorker(database, databaseMutex, responseWorkerStop);
     });
+    const SelfUpdate::Config updateConfig = SelfUpdate::LoadConfig(
+        executablePath, webDirectory, migrationDirectory);
+    std::atomic<bool> updateWorkerStop{false};
+    std::thread updateWorker([&]
+    {
+        SelfUpdate::RunWorker(updateWorkerStop, updateConfig);
+    });
     const Decoys::Runtime decoyRuntime = Decoys::MakeRuntime(publicBaseUrl);
     Captcha::Runtime captchaRuntime = Captcha::MakeRuntime();
     RealtimeHub realtimeHub;
@@ -4417,6 +4425,7 @@ int RunApiServer(const std::string& host, int port,
     edgeWorkerStop.store(true);
     trustWorkerStop.store(true);
     responseWorkerStop.store(true);
+    updateWorkerStop.store(true);
     reloadStop.store(true);
     if (edgeWorker.joinable())
         edgeWorker.join();
@@ -4424,6 +4433,8 @@ int RunApiServer(const std::string& host, int port,
         trustWorker.join();
     if (responseWorker.joinable())
         responseWorker.join();
+    if (updateWorker.joinable())
+        updateWorker.join();
     if (reloadWorker.joinable())
         reloadWorker.join();
     if (!listening)

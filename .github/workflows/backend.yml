@@ -31,7 +31,7 @@ jobs:
     needs: linux
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       packages: write
     steps:
       - uses: actions/checkout@v4
@@ -59,3 +59,35 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            KLYRO_COMMIT=${{ github.sha }}
+      - name: Build server update bundle
+        run: |
+          set -euo pipefail
+          rm -rf update-bundle update-assets
+          mkdir -p update-bundle/web update-bundle/migrations update-assets
+          docker build --target build -f server/Dockerfile -t klyro-backend-bundle .
+          container_id="$(docker create klyro-backend-bundle)"
+          docker cp "${container_id}:/build/klyro-backend" update-bundle/klyro-backend
+          docker rm "${container_id}" >/dev/null
+          cp -R server/web/. update-bundle/web/
+          cp -R server/migrations/. update-bundle/migrations/
+          printf '%s\n' "${GITHUB_SHA}" > update-bundle/klyro-commit
+          printf '%s\n' "${GITHUB_SHA}" > update-assets/klyro-server-commit.txt
+          tar -C update-bundle -cf update-assets/klyro-server-linux-x64.tar \
+            klyro-backend klyro-commit web migrations
+          ls -lh update-assets
+      - name: Publish server update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! gh release view server-latest >/dev/null 2>&1; then
+            gh release create server-latest --prerelease \
+              --title "Klyro server latest" \
+              --notes "Latest Klyro server build for in-container self-update."
+          fi
+          gh release upload server-latest \
+            update-assets/klyro-server-linux-x64.tar \
+            update-assets/klyro-server-commit.txt \
+            --clobber

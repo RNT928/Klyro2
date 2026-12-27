@@ -15,6 +15,8 @@ RUN cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release \
 
 FROM debian:trixie-slim
 
+ARG KLYRO_COMMIT=unknown
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates curl libcpp-httplib0.18 libsqlite3-0 libssl3 \
@@ -26,6 +28,11 @@ RUN apt-get update \
 COPY --from=build /build/klyro-backend /app/klyro-backend
 COPY server/migrations/ /app/migrations/
 COPY server/web/ /app/web/
+
+# The running server replaces these files in place when it self-updates, so
+# the service user owns them. KLYRO_COMMIT marks the build in the image.
+RUN printf '%s\n' "$KLYRO_COMMIT" > /app/klyro-commit \
+    && chown -R klyro:klyro /app
 
 USER klyro
 WORKDIR /app
