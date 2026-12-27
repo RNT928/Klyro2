@@ -104,7 +104,7 @@ not start until anti-cheat initialization succeeds.
 Install CMake, Visual C++, and vcpkg. With vcpkg as an environment-wide toolchain:
 
 ```powershell
-vcpkg install glfw3:x64-windows-static glm:x64-windows-static cgltf:x64-windows-static stb:x64-windows-static 'cpp-httplib[openssl,brotli]:x64-windows-static' nlohmann-json:x64-windows-static openssl:x64-windows-static
+vcpkg install glfw3:x64-windows-static glm:x64-windows-static cgltf:x64-windows-static stb:x64-windows-static 'cpp-httplib[openssl,brotli,zlib]:x64-windows-static' nlohmann-json:x64-windows-static openssl:x64-windows-static
 cmake -S client -B build/client `
   -G "NMake Makefiles" `
   -DCMAKE_BUILD_TYPE=Release `

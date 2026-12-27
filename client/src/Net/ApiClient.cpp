@@ -263,10 +263,11 @@ ApiResult ApiClient::AcquireCaptchaToken(const std::string& action, int keyEvent
 
     const std::string siteKey = ReadString(config.data, "siteKey");
     const std::string userAgent = ClientUserAgent();
+    // Let the HTTP library pick the encoding it can decode. Asking for gzip
+    // breaks requests when the client is built without gzip support.
     const std::vector<std::pair<std::string, std::string>> headers = {
         {"Accept", "application/json"},
         {"Accept-Language", "en-US,en;q=0.9"},
-        {"Accept-Encoding", "gzip, deflate"},
         {"User-Agent", userAgent},
         {"Origin", m_Origin},
     };
@@ -278,8 +279,12 @@ ApiResult ApiClient::AcquireCaptchaToken(const std::string& action, int keyEvent
             "&protocolVersions=1",
         {}, false, 5000, 8000, headers);
     if (!challenge.ok)
-        return {false, challenge.status, "Could not start the security check. Try again.",
-                nlohmann::json::object()};
+    {
+        std::string message = "Could not start the security check. Try again.";
+        if (ReadString(challenge.data, "error") == "rate_limited")
+            message = "Too many security checks. Wait a moment and try again.";
+        return {false, challenge.status, message, nlohmann::json::object()};
+    }
 
     std::int64_t protocolVersion = 0;
     std::int64_t difficulty = 0;
