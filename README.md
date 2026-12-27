@@ -7,7 +7,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - User registration and secure token-based login
 - User profiles and admin roles
 - Game creation, discovery, visits, and server assignment
-- Shared server-backed game rooms with live multiplayer avatar presence
+- Shared server-backed game rooms with live multiplayer avatar presence, push room updates over Server-Sent Events, and proximity chat
 - Asset moderation, inventory, purchasing, and balances
 - Friend requests and friendships
 - Groups and membership
@@ -231,7 +231,7 @@ release branch with pull requests and the validation check.
 | Browser accounts and captcha | `GET /login`, `GET /signup`, `GET /auth.js`, `GET /klyro-captcha.js`, `POST /api/v1/auth/web/signup`, `POST /api/v1/auth/web/login`, `GET /api/v1/captcha/config`, `GET /api/v1/captcha/challenge`, `POST /api/v1/captcha/verify`, `POST /api/v1/captcha/score`, `POST /api/v1/captcha/token/verify`, `POST /api/v1/captcha/siteverify`, `GET/PUT/POST/PATCH /api/v1/admin/captcha`, `GET /api/v1/admin/captcha/verdicts`, `POST /api/v1/admin/captcha/rotate-secret` |
 | Captcha compatibility | `GET /api/pow/challenge`, `POST /api/verify`, `POST /api/score`, `POST /api/token/verify`, `POST /siteverify`, `POST /turnstile/v0/siteverify`, `POST /recaptcha/api/siteverify`, widget script aliases `GET /turnstile/v0/api.js`, `GET /1/api.js`, `GET /recaptcha/api.js` |
 | Users | `GET /api/v1/users`, `GET/PATCH /api/v1/users/:id`, `GET /api/v1/users/me` |
-| Games | `GET/POST /api/v1/games`, `GET/PATCH/DELETE /api/v1/games/:id`, `POST /api/v1/games/:id/visit`, `POST /api/v1/games/:id/join`, `POST /api/v1/games/:id/sync`, `POST /api/v1/games/:id/leave` |
+| Games | `GET/POST /api/v1/games`, `GET/PATCH/DELETE /api/v1/games/:id`, `POST /api/v1/games/:id/visit`, `POST /api/v1/games/:id/join`, `POST /api/v1/games/:id/sync`, `POST /api/v1/games/:id/leave`, `GET /api/v1/games/:id/events` |
 | Studio projects | `GET/PUT /api/v1/games/:id/project` |
 | Assets | `GET/POST /api/v1/assets`, `POST /api/v1/assets/:id/upload`, `POST /api/v1/assets/:id/purchase`, `GET /assets/:key` |
 | Friends | `GET /api/v1/friends`, `GET /api/v1/friends/requests`, `POST /api/v1/friends/:id`, `POST /api/v1/friends/:id/accept` |
@@ -286,7 +286,13 @@ relies on an undocumented Windows stack offset.
 
 The C++ server preserves the existing API contracts, including the shared
 `join`, `sync`, and `leave` game-room endpoints used for multiplayer presence.
-It runs the ordered SQL migrations in `server/migrations` before accepting
+`GET /api/v1/games/:id/events` is a Server-Sent Events stream for an active room
+member. It sends the current player list and nearby proximity messages, then
+sends a new `state` event when players join, move, leave, or send a nearby
+message. Streams send a heartbeat every 10 seconds and close after two minutes;
+the client reconnects as needed. The desktop client sends positions about ten
+times per second and reads room updates from this stream instead of polling.
+The server runs the ordered SQL migrations in `server/migrations` before accepting
 requests. Uploaded files live in the persistent `/data/assets` directory.
 
 UltimateAntiCheat by AlSch092 is included under AGPL-3.0 at the pinned revision documented
@@ -334,8 +340,8 @@ server-hosted Studio game; **LOAD CLOUD** reloads its saved scene. Use **CREATE
 **PLAY TEST** runs a local preview until the project is published. For a
 published project, it saves the current scene and starts a shared multiplayer
 room. All players load the same saved scene and run its deterministic startup
-script locally; the room service synchronizes player presence and positions,
-not scene edits or authoritative physics.
+script locally; the room service pushes player positions and proximity chat to
+players as they change, not scene edits or authoritative physics.
 
 KlyroScript has a deliberately small, non-Turing-complete command set. Scripts
 run locally with statement, part-count, output, and input-size limits; they have

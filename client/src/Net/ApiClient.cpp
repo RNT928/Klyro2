@@ -3,9 +3,11 @@
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #include <httplib.h>
 
+#include <chrono>
 #include <iomanip>
 #include <memory>
 #include <sstream>
+#include <thread>
 #include <cctype>
 
 namespace {
@@ -353,6 +355,131 @@ ApiResult ApiClient::SyncGame(long long gameId, float x, float y, float z, float
 {
     return Request("POST", "/api/v1/games/" + std::to_string(gameId) + "/sync",
                    {{"x", x}, {"y", y}, {"z", z}, {"yaw", yaw}}, true, 1000, 1000);
+}
+
+ApiResult ApiClient::StreamGameEvents(
+    long long gameId, const std::atomic<bool>& stop,
+    const std::function<void(const nlohmann::json&)>& onState)
+{
+    if (!m_ConfigurationError.empty())
+        return {false, 0, m_ConfigurationError, nlohmann::json::object()};
+    if (m_Host.empty())
+        return {false, 0, "The configured API URL is empty", nlohmann::json::object()};
+
+    const std::string path = "/api/v1/games/" + std::to_string(gameId) + "/events";
+    while (!stop.load())
+    {
+        httplib::Headers headers;
+        headers.emplace("Accept", "text/event-stream");
+        headers.emplace("Cache-Control", "no-cache");
+        if (!m_Token.empty())
+            headers.emplace("Authorization", "Bearer " + m_Token);
+
+        int statusCode = 0;
+        bool receivedStream = false;
+        std::string buffer;
+        std::string eventName;
+        std::string eventData;
+        const auto consume = [&](const char* data, size_t length) -> bool
+        {
+            if (stop.load())
+                return false;
+            buffer.append(data, length);
+            size_t newline = 0;
+            while ((newline = buffer.find('\n')) != std::string::npos)
+            {
+                std::string line = buffer.substr(0, newline);
+                buffer.erase(0, newline + 1);
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                if (line.empty())
+                {
+                    if (!eventData.empty() && (eventName.empty() || eventName == "state"))
+                    {
+                        const auto parsed = nlohmann::json::parse(eventData, nullptr, false);
+                        if (!parsed.is_discarded() && parsed.is_object() && onState)
+                            onState(parsed);
+                    }
+                    eventName.clear();
+                    eventData.clear();
+                    continue;
+                }
+                if (line[0] == ':')
+                    continue;
+                const auto colon = line.find(':');
+                const std::string field = colon == std::string::npos
+                    ? line : line.substr(0, colon);
+                std::string value = colon == std::string::npos
+                    ? std::string() : line.substr(colon + 1);
+                if (!value.empty() && value[0] == ' ')
+                    value.erase(0, 1);
+                if (field == "event")
+                    eventName = value;
+                else if (field == "data")
+                {
+                    if (!eventData.empty())
+                        eventData.push_back('\n');
+                    eventData += value;
+                }
+            }
+            return true;
+        };
+        const auto responseHandler = [&](const httplib::Response& response) -> bool
+        {
+            statusCode = response.status;
+            receivedStream = response.status == 200;
+            return receivedStream;
+        };
+
+        httplib::Result result;
+        if (m_SSL)
+        {
+            httplib::SSLClient http(m_Host, m_Port);
+            http.enable_server_certificate_verification(true);
+            http.set_connection_timeout(3, 0);
+            http.set_read_timeout(10, 0);
+            result = http.Get(path, headers, responseHandler,
+                              [&](const char* data, size_t length)
+                              {
+                                  return consume(data, length);
+                              });
+        }
+        else
+        {
+            httplib::Client http(m_Host, m_Port);
+            http.set_connection_timeout(3, 0);
+            http.set_read_timeout(10, 0);
+            result = http.Get(path, headers, responseHandler,
+                              [&](const char* data, size_t length)
+                              {
+                                  return consume(data, length);
+                              });
+        }
+
+        if (stop.load())
+            return {true, 200, "Stopped", nlohmann::json::object()};
+        if (receivedStream)
+        {
+            for (int wait = 0; wait < 5 && !stop.load(); ++wait)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
+        if (statusCode == 401 || statusCode == 403 || statusCode == 404)
+        {
+            std::string message = "Could not open the game event stream";
+            if (result && !result->body.empty())
+            {
+                const auto parsed = nlohmann::json::parse(result->body, nullptr, false);
+                if (!parsed.is_discarded() && parsed.is_object() &&
+                    parsed.contains("error") && parsed["error"].is_string())
+                    message = parsed["error"].get<std::string>();
+            }
+            return {false, statusCode, message, nlohmann::json::object()};
+        }
+        for (int wait = 0; wait < 5 && !stop.load(); ++wait)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return {true, 200, "Stopped", nlohmann::json::object()};
 }
 
 ApiResult ApiClient::LeaveGame(long long gameId)

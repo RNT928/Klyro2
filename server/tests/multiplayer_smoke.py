@@ -66,6 +66,44 @@ def raw_bytes_request(base, path, method="POST", body=b"", headers=None):
         return error.code, error.read().decode(), error.headers
 
 
+def open_event_stream(port, path, token):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    connection.putrequest("GET", path)
+    connection.putheader("Authorization", "Bearer " + token)
+    connection.putheader("Accept", "text/event-stream")
+    connection.endheaders()
+    return connection, connection.getresponse()
+
+
+def read_event_stream_state(response, predicate=None):
+    event = ""
+    data = []
+    while True:
+        raw = response.readline()
+        assert raw, "event stream closed before a matching state arrived"
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if line == "":
+            if event == "state" and data:
+                state = json.loads("\n".join(data))
+                event = ""
+                data = []
+                if predicate is None or predicate(state):
+                    return state
+            else:
+                event = ""
+                data = []
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("event:"):
+            event = line[6:].strip()
+        elif line.startswith("data:"):
+            value = line[5:]
+            if value.startswith(" "):
+                value = value[1:]
+            data.append(value)
+
+
 def http_raw(port, method, path, headers=None, body=None):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
     connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
@@ -3441,6 +3479,20 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
             )
             assert status == 200 and len(joined["players"]) == index + 1, (status, joined)
 
+        status, api_index = request(base, "/api/v1")
+        assert api_index["gameRooms"]["events"] == "/api/v1/games/:id/events", api_index
+        status, _ = request(base, f"/api/v1/games/{game_id}/events")
+        assert status == 401, status
+
+        event_connection, event_response = open_event_stream(
+            port, f"/api/v1/games/{game_id}/events", tokens[0]
+        )
+        assert event_response.status == 200, event_response.status
+        assert event_response.getheader("Content-Type", "").startswith("text/event-stream"), event_response.headers
+        assert event_response.getheader("Cache-Control") == "no-cache", event_response.headers
+        initial_state = read_event_stream_state(event_response)
+        assert len(initial_state["players"]) == 2, initial_state
+
         status, snapshot = request(
             base, f"/api/v1/games/{game_id}/sync", "POST",
             {"x": 12.5, "y": 2, "z": -4, "yaw": 1.25}, tokens[0],
@@ -3449,16 +3501,63 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         player = next(player for player in snapshot["players"]
                       if player["userId"] == user_ids[0])
         assert player["x"] == 12.5 and player["y"] == 2, player
+        state = read_event_stream_state(
+            event_response,
+            lambda item: any(entry["userId"] == user_ids[0] and entry["x"] == 12.5
+                             for entry in item["players"]),
+        )
+        assert state["gameId"] == game_id, state
+
+        status, _ = request(
+            base, f"/api/v1/games/{game_id}/sync", "POST",
+            {"x": 6, "y": 2, "z": -4, "yaw": 0}, tokens[1],
+        )
+        assert status == 200, status
+        read_event_stream_state(
+            event_response,
+            lambda item: any(entry["userId"] == user_ids[1] and entry["x"] == 6
+                             for entry in item["players"]),
+        )
+
+        message_body = "hello from the realtime room"
+        status, sent = request(
+            base, "/api/v1/messages", "POST",
+            {"body": message_body, "channel": f"proximity:{game_id}"}, tokens[1],
+        )
+        assert status == 201, (status, sent)
+        state = read_event_stream_state(
+            event_response,
+            lambda item: any(message.get("body") == message_body
+                             for message in item["messages"]),
+        )
+        sent_message = next(message for message in state["messages"]
+                            if message["body"] == message_body)
+        assert sent_message["senderId"] == user_ids[1], sent_message
 
         status, _ = request(
             base, f"/api/v1/games/{game_id}/leave", "POST", {}, tokens[1]
         )
         assert status == 200, status
+        state = read_event_stream_state(event_response, lambda item: len(item["players"]) == 1)
+        assert state["players"][0]["userId"] == user_ids[0], state
+
         status, snapshot = request(
             base, f"/api/v1/games/{game_id}/sync", "POST",
             {"x": 13, "y": 2, "z": -4, "yaw": 1.25}, tokens[0],
         )
         assert status == 200 and len(snapshot["players"]) == 1, (status, snapshot)
+
+        status, _ = request(
+            base, f"/api/v1/games/{game_id}/leave", "POST", {}, tokens[0]
+        )
+        assert status == 200, status
+        closed = False
+        for _ in range(100):
+            if event_response.readline() == b"":
+                closed = True
+                break
+        assert closed, "event stream should close after the viewer leaves"
+        event_connection.close()
     finally:
         process.terminate()
         try:

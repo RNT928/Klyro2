@@ -1,6 +1,8 @@
 #pragma once
 
 #include <nlohmann/json.hpp>
+#include <atomic>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -67,6 +69,8 @@ public:
     ApiResult VisitGame(long long gameId);
     ApiResult JoinGame(long long gameId);
     ApiResult SyncGame(long long gameId, float x, float y, float z, float yaw);
+    ApiResult StreamGameEvents(long long gameId, const std::atomic<bool>& stop,
+                               const std::function<void(const nlohmann::json&)>& onState);
     ApiResult LeaveGame(long long gameId);
     ApiResult FetchInventory();
     ApiResult FetchAssets();
