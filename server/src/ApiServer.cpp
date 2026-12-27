@@ -1,12 +1,14 @@
 #include "ApiServer.h"
 
 #include "Captcha.h"
+#include "ClientAddress.h"
 #include "AgentIdentity.h"
 #include "AiDetections.h"
 #include "Database.h"
 #include "Decoys.h"
 #include "EdgeSensor.h"
 #include "ResponseActions.h"
+#include "Roles.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -21,6 +23,8 @@
 #include <chrono>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -225,7 +229,7 @@ void Success(httplib::Response& response, const Json& body = Json::object(), int
 
 std::string ClientAddress(const httplib::Request& request)
 {
-    return request.remote_addr;
+    return ClientIpAddress(request);
 }
 
 std::optional<AuthUser> Authenticate(Database& db, const httplib::Request& request)
@@ -256,11 +260,12 @@ bool RequireAuth(Database& db, const httplib::Request& request,
     return true;
 }
 
-bool IsAdmin(const AuthUser& user, httplib::Response& response)
+bool RequirePermission(Database& db, const AuthUser& user, httplib::Response& response,
+                       const std::string& permission)
 {
-    if (user.role == "admin")
+    if (Roles::Has(db, user.role, permission))
         return true;
-    Error(response, 403, "Admin access required");
+    Error(response, 403, "Missing permission: " + permission);
     return false;
 }
 
@@ -305,6 +310,61 @@ Json GamePlayers(Database& db, std::int64_t gameId, const std::string& since)
         "FROM game_players gp JOIN users u ON u.id = gp.user_id "
         "WHERE gp.game_id = ? AND gp.last_seen_at >= ? ORDER BY gp.user_id",
         gameId, since);
+}
+
+Json NearbyMessages(Database& db, std::int64_t gameId, std::int64_t userId,
+                    const std::string& since)
+{
+    const Json receiver = db.One(
+        "SELECT x, y, z FROM game_players WHERE game_id = ? AND user_id = ? "
+        "AND last_seen_at >= ?", gameId, userId, since);
+    if (receiver.is_null())
+        return nullptr;
+    Json messages = Json::array();
+    for (const Json& row : db.Rows(
+             "SELECT m.id, m.sender_id, u.display_name AS sender_name, m.recipient_id, "
+             "m.channel, m.body, m.created_at, gp.x, gp.y, gp.z FROM messages m "
+             "JOIN users u ON u.id = m.sender_id LEFT JOIN game_players gp "
+             "ON gp.game_id = ? AND gp.user_id = m.sender_id "
+             "WHERE m.channel = ? ORDER BY m.id DESC LIMIT 100",
+             gameId, "proximity:" + std::to_string(gameId)))
+    {
+        if (row["x"].is_null() || row["y"].is_null() || row["z"].is_null())
+            continue;
+        const double dx = row["x"].get<double>() - receiver["x"].get<double>();
+        const double dy = row["y"].get<double>() - receiver["y"].get<double>();
+        const double dz = row["z"].get<double>() - receiver["z"].get<double>();
+        if (std::sqrt(dx * dx + dy * dy + dz * dz) <= 30.0)
+            messages.push_back({{"id", row["id"]}, {"senderId", row["sender_id"]},
+                                {"senderName", row["sender_name"]},
+                                {"recipientId", row["recipient_id"]},
+                                {"channel", row["channel"]}, {"body", row["body"]},
+                                {"createdAt", row["created_at"]}});
+    }
+    std::reverse(messages.begin(), messages.end());
+    return messages;
+}
+
+struct GameRealtimeState
+{
+    bool ok = false;
+    Json payload = Json::object();
+};
+
+GameRealtimeState ReadGameRealtimeState(Database& db, std::int64_t gameId,
+                                        std::int64_t userId)
+{
+    const std::string since = ActiveSince();
+    if (db.One("SELECT 1 FROM game_players WHERE game_id = ? AND user_id = ? "
+               "AND last_seen_at >= ?", gameId, userId, since).is_null())
+        return {};
+    const Json messages = NearbyMessages(db, gameId, userId, since);
+    if (messages.is_null())
+        return {};
+    return {true,
+            {{"gameId", gameId},
+             {"players", GamePlayers(db, gameId, since)},
+             {"messages", messages}}};
 }
 
 void EnsureDefaultGamePasses(Database& db, std::int64_t gameId)
@@ -422,6 +482,60 @@ std::string LoadWebPage(const std::filesystem::path& webDirectory,
         throw std::runtime_error("Frontend page is empty: " + path.string());
     return page;
 }
+
+class RealtimeHub
+{
+public:
+    void Notify(std::int64_t gameId)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            ++m_versions[gameId];
+        }
+        m_changed.notify_all();
+    }
+
+    std::uint64_t Version(std::int64_t gameId) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto found = m_versions.find(gameId);
+        return found == m_versions.end() ? 0 : found->second;
+    }
+
+    void Wait(std::int64_t gameId, std::uint64_t version, int timeoutMs) const
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_changed.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]
+        {
+            if (m_stopped)
+                return true;
+            const auto found = m_versions.find(gameId);
+            const auto current = found == m_versions.end() ? 0 : found->second;
+            return current != version;
+        });
+    }
+
+    void Stop()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stopped = true;
+        }
+        m_changed.notify_all();
+    }
+
+    bool Stopped() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_stopped;
+    }
+
+private:
+    mutable std::mutex m_mutex;
+    mutable std::condition_variable m_changed;
+    std::map<std::int64_t, std::uint64_t> m_versions;
+    bool m_stopped = false;
+};
 
 class WebAssets
 {
@@ -660,12 +774,13 @@ void RespondApi(httplib::Response& response, const Captcha::ApiResult& result)
     Respond(response, result.status, result.body);
 }
 
-Json SessionPayload(const Json& user, const std::string& token)
+Json SessionPayload(Database& db, const Json& user, const std::string& token)
 {
     return {{"id", user["id"]}, {"username", user["username"]},
             {"displayName", user["display_name"]}, {"bio", user["bio"]},
             {"avatarColor", user["avatar_color"]}, {"status", "online"},
             {"balance", user["balance"]}, {"role", user["role"]},
+            {"permissions", Roles::ForRole(db, user.value("role", std::string("user")))},
             {"createdAt", user["created_at"]}, {"token", token}};
 }
 
@@ -750,7 +865,7 @@ void HandleSignup(Database& db, const httplib::Request& request, httplib::Respon
     {
         const std::string token = CreateSession(db, row["id"].get<std::int64_t>());
         Audit(db, row["id"].get<std::int64_t>(), "signup", "user", row["id"].get<std::int64_t>());
-        Success(response, SessionPayload(row, token), 201);
+        Success(response, SessionPayload(db, row, token), 201);
         return;
     }
     Success(response, PublicUser(row), 201);
@@ -808,7 +923,7 @@ void HandleLogin(Database& db, const httplib::Request& request, httplib::Respons
     const std::string token = CreateSession(db, user["id"].get<std::int64_t>());
     Audit(db, user["id"].get<std::int64_t>(), "login", "user",
           user["id"].get<std::int64_t>());
-    Success(response, SessionPayload(user, token));
+    Success(response, SessionPayload(db, user, token));
 }
 
 void SendHtmlPage(const std::string& page, httplib::Response& response)
@@ -870,7 +985,8 @@ std::string EdgeIpHash(const std::string& secret, const std::string& ip)
                           : HmacSha256(secret, "edge-ip:" + ip);
 }
 
-void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
+void HandleRequest(Database& db, RealtimeHub& realtime, std::mutex& databaseMutex,
+                   const std::filesystem::path& assetDirectory,
                    const WebAssets& web,
                    const std::string& publicBaseUrl, const std::string& deviceSecret,
                    const std::string& telemetrySecret, const Decoys::Runtime& decoyRuntime,
@@ -999,7 +1115,8 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
             {"games", "/api/v1/games"},
             {"gameRooms", {{"join", "/api/v1/games/:id/join"},
                            {"sync", "/api/v1/games/:id/sync"},
-                           {"leave", "/api/v1/games/:id/leave"}}},
+                           {"leave", "/api/v1/games/:id/leave"},
+                           {"events", "/api/v1/games/:id/events"}}},
             {"assets", "/api/v1/assets"},
             {"assetUpload", "/api/v1/assets/:id/upload"},
             {"friends", "/api/v1/friends"},
@@ -1056,6 +1173,10 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
             {"automation", {{"connection", "/api/automation/v1/connection"},
                             {"detections", "/api/automation/v1/detections"}}},
             {"admin", "/admin"},
+            {"roles", {{"list", "/api/v1/admin/roles"},
+                       {"create", "/api/v1/admin/roles"}}},
+            {"adminUsers", {{"list", "/api/v1/admin/users"},
+                            {"assignRole", "/api/v1/admin/users/:id/role"}}},
             {"properties", "/api/v1/admin/properties"},
             {"apiKeys", "/api/v1/admin/api-keys"},
             {"moderation", "/api/v1/reports"},
@@ -1234,6 +1355,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                            {"displayName", row["display_name"]}, {"bio", row["bio"]},
                            {"avatarColor", row["avatar_color"]}, {"status", row["status"]},
                            {"balance", row["balance"]}, {"role", row["role"]},
+                           {"permissions", Roles::ForRole(db, row.value("role", std::string("user")))},
                            {"createdAt", row["created_at"]}});
         return;
     }
@@ -1271,7 +1393,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
             else Success(response, PublicUser(row));
             return;
         }
-        if (auth.id != *id && auth.role != "admin")
+        if (auth.id != *id && !Roles::Has(db, auth.role, "users.manage"))
         {
             Error(response, 403, "Cannot modify this user");
             return;
@@ -1839,6 +1961,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                    auth.id, *id, now);
         db.Execute("UPDATE games SET visits = visits + 1 WHERE id = ?", *id);
         const Json players = GamePlayers(db, *id, since);
+        realtime.Notify(*id);
         Success(response, {{"gameId", *id},
                            {"server", {{"id", *id},
                                        {"maxPlayers", game.value("max_players", 50)},
@@ -1853,7 +1976,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!RateLimit(db, "game_sync:" + std::to_string(auth.id), 180, 60))
+        if (!RateLimit(db, "game_sync:" + std::to_string(auth.id), 1200, 60))
         {
             Error(response, 429, "Too many game updates");
             return;
@@ -1881,6 +2004,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         if (IsRestricted(db, auth.id, "game_restriction"))
         {
             db.Execute("DELETE FROM game_players WHERE game_id = ? AND user_id = ?", *id, auth.id);
+            realtime.Notify(*id);
             Error(response, 403, "Game access is restricted");
             return;
         }
@@ -1892,6 +2016,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
             Error(response, 409, "Join the game server before syncing");
             return;
         }
+        realtime.Notify(*id);
         Success(response, {{"gameId", *id}, {"players", GamePlayers(db, *id, ActiveSince())}});
         return;
     }
@@ -1903,7 +2028,87 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         if (!RequireAuth(db, request, response, auth))
             return;
         db.Execute("DELETE FROM game_players WHERE game_id = ? AND user_id = ?", *id, auth.id);
+        realtime.Notify(*id);
         Success(response, {{"gameId", *id}});
+        return;
+    }
+
+    if (const auto id = PathId(path, R"(/api/v1/games/([0-9]+)/events)");
+        id && method == "GET")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        const Json game = db.One("SELECT owner_id, is_private FROM games WHERE id = ?", *id);
+        if (game.is_null() ||
+            (game.value("is_private", 0) != 0 && game.value("owner_id", 0LL) != auth.id))
+        {
+            Error(response, 404, "Game not found");
+            return;
+        }
+        if (IsRestricted(db, auth.id, "game_restriction"))
+        {
+            Error(response, 403, "Game access is restricted");
+            return;
+        }
+        if (db.One("SELECT 1 FROM game_players WHERE game_id = ? AND user_id = ? "
+                   "AND last_seen_at >= ?", *id, auth.id, ActiveSince()).is_null())
+        {
+            Error(response, 403, "Join the game server before reading room events");
+            return;
+        }
+        response.set_header("Cache-Control", "no-cache");
+        response.set_header("X-Content-Type-Options", "nosniff");
+        response.set_header("X-Accel-Buffering", "no");
+        const std::int64_t gameId = *id;
+        const std::int64_t userId = auth.id;
+        response.set_chunked_content_provider(
+            "text/event-stream",
+            [&db, &databaseMutex, &realtime, gameId, userId](
+                size_t, httplib::DataSink& sink) -> bool
+            {
+                if (!sink.is_writable || !sink.is_writable())
+                    return false;
+                const auto started = std::chrono::steady_clock::now();
+                auto lastWrite = started;
+                std::uint64_t lastVersion = realtime.Version(gameId);
+                bool first = true;
+                for (;;)
+                {
+                    if (realtime.Stopped())
+                        return false;
+                    const auto version = realtime.Version(gameId);
+                    if (first || version != lastVersion)
+                    {
+                        GameRealtimeState state;
+                        {
+                            std::lock_guard<std::mutex> lock(databaseMutex);
+                            state = ReadGameRealtimeState(db, gameId, userId);
+                        }
+                        if (!state.ok)
+                            return false;
+                        state.payload["version"] = static_cast<long long>(version);
+                        const std::string frame =
+                            "event: state\ndata: " + state.payload.dump() + "\n\n";
+                        if (!sink.write(frame.data(), frame.size()))
+                            return false;
+                        lastVersion = version;
+                        lastWrite = std::chrono::steady_clock::now();
+                        first = false;
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now - started > std::chrono::seconds(120))
+                        return false;
+                    if (now - lastWrite > std::chrono::seconds(10))
+                    {
+                        static constexpr char heartbeat[] = ": keep-alive\n\n";
+                        if (!sink.write(heartbeat, sizeof(heartbeat) - 1))
+                            return false;
+                        lastWrite = now;
+                    }
+                    realtime.Wait(gameId, lastVersion, 200);
+                }
+            });
         return;
     }
 
@@ -2309,6 +2514,12 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                        "VALUES(?, ?, ?, ?, ?)", auth.id,
                        recipient.is_null() ? SqlValue(nullptr) : ToSqlValue(recipient.get<long long>()),
                        channel, body["body"].get<std::string>(), createdAt);
+            if (channel.rfind("proximity:", 0) == 0)
+            {
+                const auto gameId = std::strtoll(channel.c_str() + 10, nullptr, 10);
+                if (gameId > 0)
+                    realtime.Notify(gameId);
+            }
             Success(response, {{"id", db.LastInsertId()}, {"createdAt", createdAt}}, 201);
             return;
         }
@@ -2330,40 +2541,24 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
                 return;
             }
         }
-        Json messages = Json::array();
         if (channel.rfind("proximity:", 0) == 0)
         {
             const auto gameId = std::strtoll(channel.c_str() + 10, nullptr, 10);
-            const Json receiver = db.One(
-                "SELECT x, y, z FROM game_players WHERE game_id = ? AND user_id = ? "
-                "AND last_seen_at >= ?", gameId, auth.id, ActiveSince());
-            if (gameId <= 0 || receiver.is_null())
+            if (gameId <= 0)
             {
                 Error(response, 403, "Join the game server before using proximity chat");
                 return;
             }
-            for (const Json& row : db.Rows(
-                     "SELECT m.id, m.sender_id, u.display_name AS sender_name, m.recipient_id, "
-                     "m.channel, m.body, m.created_at, gp.x, gp.y, gp.z FROM messages m "
-                     "JOIN users u ON u.id = m.sender_id LEFT JOIN game_players gp "
-                     "ON gp.game_id = ? AND gp.user_id = m.sender_id "
-                     "WHERE m.channel = ? ORDER BY m.id DESC LIMIT 100", gameId, channel))
+            const Json messages = NearbyMessages(db, gameId, auth.id, ActiveSince());
+            if (messages.is_null())
             {
-                if (row["x"].is_null() || row["y"].is_null() || row["z"].is_null())
-                    continue;
-                const double dx = row["x"].get<double>() - receiver["x"].get<double>();
-                const double dy = row["y"].get<double>() - receiver["y"].get<double>();
-                const double dz = row["z"].get<double>() - receiver["z"].get<double>();
-                if (std::sqrt(dx * dx + dy * dy + dz * dz) <= 30.0)
-                    messages.push_back({{"id", row["id"]}, {"senderId", row["sender_id"]},
-                                        {"senderName", row["sender_name"]},
-                                        {"recipientId", row["recipient_id"]},
-                                        {"channel", row["channel"]}, {"body", row["body"]},
-                                        {"createdAt", row["created_at"]}});
+                Error(response, 403, "Join the game server before using proximity chat");
+                return;
             }
-            std::reverse(messages.begin(), messages.end());
+            Success(response, {{"messages", messages}});
+            return;
         }
-        else
+        Json messages = Json::array();
         {
             for (const Json& row : db.Rows(
                      "SELECT m.id, m.sender_id, u.username AS sender_name, m.recipient_id, "
@@ -2499,6 +2694,98 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         return;
     }
 
+    if (path == "/api/v1/admin/roles" || path.rfind("/api/v1/admin/roles/", 0) == 0)
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (method == "GET" && path == "/api/v1/admin/roles")
+        {
+            if (!RequirePermission(db, auth, response, "roles.view"))
+                return;
+            Success(response, Roles::List(db));
+            return;
+        }
+        if (method == "POST" && path == "/api/v1/admin/roles")
+        {
+            if (!RequirePermission(db, auth, response, "roles.manage"))
+                return;
+            const Roles::ApiResult result = Roles::Create(
+                db, ReadBody(request), auth.role, Roles::ForRole(db, auth.role));
+            if (result.status == 201)
+                Audit(db, auth.id, "create_role", "role", 0,
+                      result.body.value("name", std::string()));
+            Respond(response, result.status, result.body);
+            return;
+        }
+        if (path.rfind("/api/v1/admin/roles/", 0) == 0)
+        {
+            if (!RequirePermission(db, auth, response, "roles.manage"))
+                return;
+            const std::string name = path.substr(std::string("/api/v1/admin/roles/").size());
+            if (name.empty() || name.find('/') != std::string::npos)
+            {
+                Error(response, 404, "Role not found");
+                return;
+            }
+            if (method == "PATCH" || method == "PUT")
+            {
+                const Roles::ApiResult result = Roles::Update(
+                    db, name, ReadBody(request), auth.role, Roles::ForRole(db, auth.role));
+                if (result.status == 200)
+                    Audit(db, auth.id, "update_role", "role", 0,
+                          result.body.value("name", name));
+                Respond(response, result.status, result.body);
+                return;
+            }
+            if (method == "DELETE")
+            {
+                const Roles::ApiResult result = Roles::Remove(db, name);
+                if (result.status == 200)
+                    Audit(db, auth.id, "delete_role", "role", 0, name);
+                Respond(response, result.status, result.body);
+                return;
+            }
+            Error(response, 405, "Method not allowed");
+            return;
+        }
+        Error(response, 404, "Not found");
+        return;
+    }
+
+    if (method == "GET" && path == "/api/v1/admin/users")
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!RequirePermission(db, auth, response, "users.view"))
+            return;
+        const std::string search = request.has_param("search")
+            ? request.get_param_value("search") : "";
+        const int limit = request.has_param("limit")
+            ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 100) : 50;
+        const Roles::ApiResult result = Roles::ListUsers(db, search, limit);
+        Respond(response, result.status, result.body);
+        return;
+    }
+
+    if (const auto userId = PathId(path, R"(/api/v1/admin/users/([0-9]+)/role)");
+        userId && (method == "PATCH" || method == "PUT"))
+    {
+        AuthUser auth;
+        if (!RequireAuth(db, request, response, auth))
+            return;
+        if (!RequirePermission(db, auth, response, "users.manage"))
+            return;
+        const Roles::ApiResult result = Roles::AssignRole(
+            db, auth.id, auth.role, Roles::ForRole(db, auth.role), *userId, ReadBody(request));
+        if (result.status == 200)
+            Audit(db, auth.id, "assign_role", "user", *userId,
+                  result.body.value("role", std::string()));
+        Respond(response, result.status, result.body);
+        return;
+    }
+
     if (method == "GET" &&
         (path == "/api/v1/admin/anticheat/devices" ||
          path == "/api/v1/admin/anticheat/events"))
@@ -2506,7 +2793,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "moderation.view"))
             return;
         if (path == "/api/v1/admin/anticheat/devices")
         {
@@ -2546,7 +2833,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "moderation.manage"))
             return;
         const Json body = ReadBody(request);
         if (!body.is_object() || !body.contains("status") || !body["status"].is_string() ||
@@ -2575,7 +2862,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "moderation.view"))
             return;
         Json actions = Json::array();
         for (const Json& row : db.Rows(
@@ -2600,7 +2887,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "moderation.manage"))
             return;
         const Json body = ReadBody(request);
         const std::set<std::string> types{"warning", "chat_restriction", "game_restriction", "ban"};
@@ -2658,7 +2945,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "moderation.manage"))
             return;
         const std::string revokedAt = Now();
         if (!db.Execute(
@@ -2943,7 +3230,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "crash_reports.view"))
             return;
         const int limit = request.has_param("limit")
             ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 100) : 50;
@@ -2969,7 +3256,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "bot.view"))
             return;
         const int limit = request.has_param("limit")
             ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 100) : 50;
@@ -2998,7 +3285,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "bot.view"))
             return;
         const int limit = request.has_param("limit")
             ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 100) : 50;
@@ -3040,7 +3327,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "bot.view"))
             return;
         const Json last = db.One("SELECT MAX(created_at) AS last_seen FROM bot_heartbeats");
         const std::string lastSeen = last.is_object() && last.contains("last_seen") &&
@@ -3088,7 +3375,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "ai.view"))
             return;
         if (method != "GET")
         {
@@ -3139,7 +3426,8 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response,
+                               method == "GET" ? "captcha.view" : "captcha.manage"))
             return;
         if (method == "GET" && path == "/api/v1/admin/captcha")
         {
@@ -3184,7 +3472,12 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        const bool actorPath = path == "/api/v1/admin/actors" ||
+                               path.rfind("/api/v1/admin/actors/", 0) == 0;
+        const std::string required =
+            actorPath ? (method == "GET" ? "actors.view" : "enforcement.manage")
+                      : (method == "GET" ? "enforcement.view" : "enforcement.manage");
+        if (!RequirePermission(db, auth, response, required))
             return;
         const auto send = [&](const ResponseActions::ApiResult& result)
         {
@@ -3494,7 +3787,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "edge.view"))
             return;
         Success(response, EdgeSensor::ConfigJson(EdgeSensor::LoadConfig(db)));
         return;
@@ -3505,7 +3798,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "edge.manage"))
             return;
         const Json body = ReadBody(request);
         EdgeSensor::Config updated;
@@ -3525,7 +3818,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "edge.view"))
             return;
         const int limit = request.has_param("limit")
             ? std::clamp(std::atoi(request.get_param_value("limit").c_str()), 1, 100) : 50;
@@ -3578,7 +3871,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "edge.view"))
             return;
         const EdgeSensor::Config config = EdgeSensor::LoadConfig(db);
         const Json last = db.One("SELECT MAX(created_at) AS last_seen FROM edge_requests");
@@ -3657,7 +3950,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "verified_agents.view"))
             return;
         const std::string period = request.has_param("period")
             ? request.get_param_value("period") : std::string("24h");
@@ -3695,7 +3988,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "verified_agents.view"))
             return;
         Success(response, AgentIdentity::ListKeys(db));
         return;
@@ -3706,7 +3999,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "verified_agents.manage"))
             return;
         const Json body = ReadBody(request);
         Json result;
@@ -3802,7 +4095,13 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        const bool settingsPath =
+            path.rfind("/api/v1/admin/properties", 0) == 0 ||
+            path.rfind("/api/v1/admin/api-keys", 0) == 0;
+        const std::string required =
+            settingsPath ? (method == "GET" ? "settings.view" : "settings.manage")
+                         : (method == "GET" ? "decoys.view" : "decoys.manage");
+        if (!RequirePermission(db, auth, response, required))
             return;
         const auto send = [&](const Decoys::ApiResult& result)
         {
@@ -4013,7 +4312,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "reports.view"))
             return;
         Json reports = Json::array();
         for (const Json& row : db.Rows(
@@ -4032,7 +4331,7 @@ void HandleRequest(Database& db, const std::filesystem::path& assetDirectory,
         AuthUser auth;
         if (!RequireAuth(db, request, response, auth))
             return;
-        if (!IsAdmin(auth, response))
+        if (!RequirePermission(db, auth, response, "reports.manage"))
             return;
         const Json body = ReadBody(request);
         if (!body.is_object() || !body.contains("id") || !body["id"].is_number_integer())
@@ -4114,6 +4413,7 @@ int RunApiServer(const std::string& host, int port,
     });
     const Decoys::Runtime decoyRuntime = Decoys::MakeRuntime(publicBaseUrl);
     Captcha::Runtime captchaRuntime = Captcha::MakeRuntime();
+    RealtimeHub realtimeHub;
     const auto dispatch = [&](const httplib::Request& request, httplib::Response& response)
     {
         std::lock_guard<std::mutex> lock(databaseMutex);
@@ -4126,9 +4426,9 @@ int RunApiServer(const std::string& host, int port,
             if (EdgeSensor::Observe(database, request, response, ipHash,
                                     publicBaseUrl, telemetrySecret))
                 return;
-            HandleRequest(database, assetDirectory, webAssets, publicBaseUrl,
-                          deviceIdHmacSecret, telemetrySecret, decoyRuntime, captchaRuntime,
-                          request, response);
+            HandleRequest(database, realtimeHub, databaseMutex, assetDirectory, webAssets,
+                          publicBaseUrl, deviceIdHmacSecret, telemetrySecret, decoyRuntime,
+                          captchaRuntime, request, response);
         }
         catch (const std::exception& exception)
         {
@@ -4144,7 +4444,7 @@ int RunApiServer(const std::string& host, int port,
     server.Put(R"(/.*)", dispatch);
     server.Delete(R"(/.*)", dispatch);
     server.Options(R"(/.*)", dispatch);
-    server.new_task_queue = [] { return new httplib::ThreadPool(8); };
+    server.new_task_queue = [] { return new httplib::ThreadPool(64); };
 
     struct ExecutableStamp
     {
@@ -4185,6 +4485,7 @@ int RunApiServer(const std::string& host, int port,
                      current->size != initialExecutableStamp->size))
                 {
                     reloadRequested.store(true);
+                    realtimeHub.Stop();
                     server.stop();
                     break;
                 }
@@ -4194,6 +4495,7 @@ int RunApiServer(const std::string& host, int port,
 
     std::cout << "Klyro C++ API listening on " << host << ':' << port << std::endl;
     const bool listening = server.listen(host.c_str(), port);
+    realtimeHub.Stop();
     edgeWorkerStop.store(true);
     trustWorkerStop.store(true);
     responseWorkerStop.store(true);

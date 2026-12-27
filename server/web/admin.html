@@ -23,7 +23,7 @@
       </a>
       <p class="eyebrow">Admin console</p>
       <h1 id="login-title">Sign in to Klyro admin</h1>
-      <p class="muted">Use a Klyro account with the admin role. The session stays in this browser tab.</p>
+      <p class="muted">Use a Klyro account with admin access. The session stays in this browser tab.</p>
       <form id="login-form" novalidate>
         <div class="field">
           <label for="login-username">Username</label>
@@ -59,24 +59,29 @@
         <div class="nav-group">
           <p class="nav-title">Protection</p>
           <a href="/admin" data-link data-route="overview">Overview</a>
-          <a href="/admin/decoys" data-link data-route="decoys">Decoys</a>
-          <a href="/admin/detections" data-link data-route="detections">Detections</a>
-          <a href="/admin/verified-agents" data-link data-route="verified">Verified agents</a>
-          <a href="/admin/edge" data-link data-route="edge">Edge sensor</a>
-          <a href="/admin/bot" data-link data-route="bot">Bot detection</a>
-          <a href="/admin/ai-detections" data-link data-route="ai">AI detections</a>
-          <a href="/admin/captcha" data-link data-route="captcha">Captcha</a>
+          <a href="/admin/decoys" data-link data-route="decoys" data-perm="decoys.view">Decoys</a>
+          <a href="/admin/detections" data-link data-route="detections" data-perm="decoys.view">Detections</a>
+          <a href="/admin/verified-agents" data-link data-route="verified" data-perm="verified_agents.view">Verified agents</a>
+          <a href="/admin/edge" data-link data-route="edge" data-perm="edge.view">Edge sensor</a>
+          <a href="/admin/bot" data-link data-route="bot" data-perm="bot.view">Bot detection</a>
+          <a href="/admin/ai-detections" data-link data-route="ai" data-perm="ai.view">AI detections</a>
+          <a href="/admin/captcha" data-link data-route="captcha" data-perm="captcha.view">Captcha</a>
         </div>
         <div class="nav-group">
           <p class="nav-title">Respond</p>
-          <a href="/admin/enforcement" data-link data-route="enforcement">Enforcement</a>
-          <a href="/admin/actors" data-link data-route="actors">Actors</a>
+          <a href="/admin/enforcement" data-link data-route="enforcement" data-perm="enforcement.view">Enforcement</a>
+          <a href="/admin/actors" data-link data-route="actors" data-perm="actors.view">Actors</a>
+        </div>
+        <div class="nav-group">
+          <p class="nav-title">Access</p>
+          <a href="/admin/users" data-link data-route="users" data-perm="users.view">Users</a>
+          <a href="/admin/roles" data-link data-route="roles" data-perm="roles.view">Roles</a>
         </div>
         <div class="nav-group">
           <p class="nav-title">Settings</p>
-          <a href="/admin/settings/custom-domains" data-link data-route="domains">Custom domains</a>
-          <a href="/admin/settings/api-keys" data-link data-route="api-keys">API keys</a>
-          <a href="/admin/settings/properties" data-link data-route="properties">Properties</a>
+          <a href="/admin/settings/custom-domains" data-link data-route="domains" data-perm="decoys.view">Custom domains</a>
+          <a href="/admin/settings/api-keys" data-link data-route="api-keys" data-perm="settings.view">API keys</a>
+          <a href="/admin/settings/properties" data-link data-route="properties" data-perm="settings.view">Properties</a>
         </div>
         <div class="nav-group">
           <p class="nav-title">Site</p>

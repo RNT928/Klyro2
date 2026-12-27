@@ -643,6 +643,7 @@ static int RunApp()
     nlohmann::json gameLaunchProject = nlohmann::json::object();
     long long gameLaunchGameId = 0;
     std::thread multiplayerThread;
+    std::thread multiplayerEventsThread;
     std::atomic<bool> multiplayerStop{true};
     std::mutex multiplayerMutex;
     glm::vec3 multiplayerPosition{0.0f};
@@ -650,7 +651,6 @@ static int RunApp()
     nlohmann::json multiplayerSnapshot = nlohmann::json::array();
     nlohmann::json proximityMessages = nlohmann::json::array();
     std::set<long long> proximityMessageIds;
-    float proximityChatPollTimer = 0.0f;
     std::string multiplayerError;
     long long activeGameId = 0;
     std::map<long long, RemoteAvatar> remoteAvatars;
@@ -661,9 +661,9 @@ static int RunApp()
     auto stopMultiplayer = [&]()
     {
         const long long gameId = activeGameId;
+        multiplayerStop.store(true);
         if (multiplayerThread.joinable())
         {
-            multiplayerStop.store(true);
             multiplayerThread.join();
         }
         else if (gameId > 0)
@@ -676,6 +676,8 @@ static int RunApp()
                     multiplayerError = leaveResult.message;
             }
         }
+        if (multiplayerEventsThread.joinable())
+            multiplayerEventsThread.join();
         activeGameId = 0;
         gameBlocks.clear();
         colliders.clear();
@@ -707,6 +709,27 @@ static int RunApp()
         multiplayerStop.store(false);
         try
         {
+            multiplayerEventsThread = std::thread([&, gameId]()
+            {
+                const ApiResult result = api.StreamGameEvents(
+                    gameId, multiplayerStop,
+                    [&](const nlohmann::json& state)
+                    {
+                        std::lock_guard<std::mutex> lock(multiplayerMutex);
+                        if (state.contains("players") && state["players"].is_array())
+                            multiplayerSnapshot = state["players"];
+                        if (state.contains("messages") && state["messages"].is_array())
+                            proximityMessages = state["messages"];
+                    });
+                if (!multiplayerStop.load() && !result.ok)
+                {
+                    std::lock_guard<std::mutex> lock(multiplayerMutex);
+                    if (multiplayerError.empty())
+                        multiplayerError = result.message.empty()
+                            ? std::string("Lost the game event stream")
+                            : result.message;
+                }
+            });
             multiplayerThread = std::thread([&, gameId]()
             {
                 bool connectionErrorReported = false;
@@ -727,11 +750,10 @@ static int RunApp()
                     {
                         {
                             std::lock_guard<std::mutex> lock(multiplayerMutex);
-                            if (!connectionErrorReported)
+                            if (!connectionErrorReported && multiplayerError.empty())
                                 multiplayerError = result.ok
                                     ? "The server returned invalid player data"
                                     : result.message;
-                            multiplayerSnapshot = nlohmann::json::array();
                         }
                         connectionErrorReported = true;
                         for (int i = 0; i < 10 && !multiplayerStop.load(); ++i)
@@ -739,27 +761,8 @@ static int RunApp()
                         continue;
                     }
                     connectionErrorReported = false;
-                    {
-                        std::lock_guard<std::mutex> lock(multiplayerMutex);
-                        multiplayerSnapshot = result.data["players"];
-                    }
-                    proximityChatPollTimer -= 0.5f;
-                    if (proximityChatPollTimer <= 0.0f)
-                    {
-                       proximityChatPollTimer = 2.0f;
-                       const ApiResult chatResult = api.FetchMessages(
-                           "proximity:" + std::to_string(gameId));
-                       if (chatResult.ok &&
-                           chatResult.data.is_object() &&
-                           chatResult.data.contains("messages") &&
-                           chatResult.data["messages"].is_array())
-                       {
-                           std::lock_guard<std::mutex> lock(multiplayerMutex);
-                           proximityMessages = chatResult.data["messages"];
-                       }
-                    }
-                    for (int i = 0; i < 5 && !multiplayerStop.load(); ++i)
-                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    for (int i = 0; i < 2 && !multiplayerStop.load(); ++i)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
 
                 const ApiResult leaveResult = api.LeaveGame(gameId);
@@ -775,6 +778,10 @@ static int RunApp()
         {
             multiplayerStop.store(true);
             const ApiResult leaveResult = api.LeaveGame(gameId);
+            if (multiplayerThread.joinable())
+                multiplayerThread.join();
+            if (multiplayerEventsThread.joinable())
+                multiplayerEventsThread.join();
             pageStatus = std::string("Could not start multiplayer sync: ") + failure.what();
             if (!leaveResult.ok)
                 pageStatus += "; could not leave game server: " + leaveResult.message;

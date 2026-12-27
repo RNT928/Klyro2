@@ -35,6 +35,8 @@ an asset returns `admin.html`, so direct links and refreshes work.
 | `/admin/settings/custom-domains` | Custom domains and DNS records |
 | `/admin/settings/api-keys` | API keys and scope selection |
 | `/admin/settings/properties` | Properties |
+| `/admin/users` | User list with role assignment |
+| `/admin/roles` | Role list, permission editor, and custom role creation |
 
 `/admin/assets/admin.css` and `/admin/assets/admin.js` serve the stylesheet and
 script with `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`.
@@ -43,13 +45,14 @@ The page uses the same Content Security Policy as the main site.
 ## Sign-in and sessions
 
 1. Open `/admin`.
-2. Enter a username and password for an account with the `admin` role. The
-   first user account that signs up gets the `admin` role automatically;
-   later accounts get the `user` role.
+2. Enter a username and password for an account whose role has admin access.
+   The first user account that signs up gets the `admin` role automatically;
+   later accounts get the `user` role. An admin can assign another role on
+   `/admin/users`.
 3. When Klyro Captcha protection is on, complete the Klyro Captcha widget in
    the login card first. The card links to `/signup` for a new account.
 4. The page calls `POST /api/v1/auth/web/login` with the captcha token.
-5. An account without the admin role is refused and stays signed out.
+5. An account whose role has no permissions is refused and stays signed out.
 6. On success, the session token is kept in `sessionStorage` for that browser
    tab. Closing the tab ends the stored session token.
 7. **Sign out** calls `POST /api/v1/auth/logout` and clears the stored token.
@@ -61,6 +64,67 @@ never unlock `/api/v1/admin/*` and cannot sign in to the console.
 The console does not store API keys in browser storage. A new API key is shown
 once in a dialog, with a copy button, and is not shown again after the dialog
 closes.
+
+## Roles and permissions
+
+A role is a named set of permissions. The `roles` table stores roles and the
+`role_permissions` table stores their grants. The first signup gets the
+`admin` role. Existing accounts keep the role they have.
+
+Seeded roles:
+
+- `admin` - has every permission. It cannot be edited or deleted.
+- `moderator` - can read admin pages and reports, and can manage moderation
+  actions and anti-cheat reviews. It cannot change settings, roles, or users.
+- `user` - the default role for new accounts. It has no admin permissions.
+- `shop` - the system marketplace account. It has no admin permissions.
+
+Permissions are grouped by area:
+
+- Protection: `decoys.view`, `decoys.manage`, `verified_agents.view`,
+  `verified_agents.manage`, `edge.view`, `edge.manage`, `bot.view`, `ai.view`,
+  `captcha.view`, and `captcha.manage`.
+- Respond: `enforcement.view`, `enforcement.manage`, `actors.view`,
+  `moderation.view`, `moderation.manage`, `reports.view`, `reports.manage`, and
+  `crash_reports.view`.
+- Administration: `settings.view`, `settings.manage`, `users.view`,
+  `users.manage`, `roles.view`, and `roles.manage`.
+
+Every admin API route checks the permission that matches its area. Read routes
+need the matching `.view` permission. Write routes need the matching `.manage`
+permission. A refused request returns `403` with the missing permission name.
+
+Admin API routes:
+
+- `GET /api/v1/admin/roles` lists every role with its permissions and user
+  count, plus the full permission catalog. Needs `roles.view`.
+- `POST /api/v1/admin/roles` creates a custom role from `name`, optional
+  `label` and `description`, and a `permissions` array. Needs `roles.manage`.
+- `PUT` or `PATCH /api/v1/admin/roles/:name` changes a role's label,
+  description, or permissions. Needs `roles.manage`.
+- `DELETE /api/v1/admin/roles/:name` deletes a custom role that no user has.
+  Needs `roles.manage`.
+- `GET /api/v1/admin/users` lists accounts with their roles and the roles that
+  can be assigned. Needs `users.view`.
+- `PUT` or `PATCH /api/v1/admin/users/:id/role` assigns a role to another
+  account. Needs `users.manage`.
+
+Safety rules:
+
+- `admin`, `user`, and `shop` roles cannot be edited. System roles cannot be
+  deleted.
+- A role that is still assigned to users cannot be deleted.
+- The last remaining admin cannot be demoted.
+- A user cannot change their own role.
+- A non-admin cannot grant permissions it does not have, cannot edit a role
+  that has permissions it does not have, cannot change an admin account's
+  role, and cannot assign a role with permissions it does not have.
+
+`GET /api/v1/users/me` and the login and signup responses include a
+`permissions` array for the account. The console hides menu pages the role
+cannot open and shows a message when a page is opened without its permission.
+The `/admin/roles` page shows each role with its permission checkboxes. The
+`/admin/users` page lets an admin pick a role from a list for each account.
 
 ## Overview
 
