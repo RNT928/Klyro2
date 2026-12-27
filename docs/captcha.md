@@ -51,6 +51,10 @@ The server hosts the widget at `/klyro-captcha.js`. The global name is
 The widget runs on the same origin by default, so `configure` is optional
 when the script is served by the same Klyro backend.
 
+The widget runs proof of work in Web Workers made from `blob:` URLs. If the
+page sets a Content-Security-Policy, add `worker-src 'self' blob:` to allow
+them. Without it, the widget solves on the main thread instead.
+
 ### Auto-render
 
 Elements with `data-klyro-captcha` render a widget when the script loads.
