@@ -2,6 +2,7 @@
 
 #include "AgentIdentity.h"
 #include "AiDetections.h"
+#include "ClientAddress.h"
 #include "Database.h"
 #include "ResponseActions.h"
 
@@ -914,7 +915,8 @@ bool Observe(Database& db, const httplib::Request& request, httplib::Response& r
             return false;
 
         const std::string now = CurrentTimestamp();
-        const std::string networkGroup = NetworkGroup(request.remote_addr);
+        const std::string clientIp = ClientIpAddress(request);
+        const std::string networkGroup = NetworkGroup(clientIp);
         db.Execute(
             "INSERT INTO edge_requests(ip_hash, method, page_path, user_agent, agent, "
             "flags, score, verdict, proof_method, delegated, rdns_host, action, mode, "
@@ -934,7 +936,7 @@ bool Observe(Database& db, const httplib::Request& request, httplib::Response& r
         if (verdict == "pending" && !classification.agent.empty())
         {
             const std::int64_t requestId = db.LastInsertId();
-            const std::string ip = CleanText(request.remote_addr, 64);
+            const std::string ip = CleanText(clientIp, 64);
             if (!ip.empty())
                 db.Execute(
                     "INSERT INTO edge_verifications(request_id, ip, agent, created_at) "

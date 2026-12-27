@@ -141,7 +141,9 @@
     if (role) role.textContent = user.role || "user";
     if (joined) joined.textContent = fmtDate(user.createdAt);
     const admin = $("#session-admin");
-    if (admin) admin.hidden = user.role !== "admin";
+    const canAdmin = user.role === "admin" ||
+      (Array.isArray(user.permissions) && user.permissions.length > 0);
+    if (admin) admin.hidden = !canAdmin;
     document.title = "Klyro | " + displayName;
   }
 

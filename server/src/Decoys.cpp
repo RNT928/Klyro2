@@ -1,6 +1,8 @@
 #include "Decoys.h"
 
+#include "ClientAddress.h"
 #include "Database.h"
+#include "Roles.h"
 
 #include <httplib.h>
 #include <openssl/rand.h>
@@ -1847,7 +1849,8 @@ bool Serve(Database& db, const httplib::Request& request, httplib::Response& res
             "SELECT u.role AS role FROM sessions s JOIN users u ON u.id = s.user_id "
             "WHERE s.token_hash = ? AND s.expires_at > ?",
             Sha256Hex(authorization.substr(7)), NowIso());
-        admin = !user.is_null() && user.value("role", std::string()) == "admin";
+        admin = !user.is_null() &&
+                Roles::Has(db, user.value("role", std::string()), "decoys.view");
     }
     std::string kind = "access";
     if (admin)
@@ -3242,7 +3245,7 @@ ApiResult KeySubmitDetection(Database& db, const httplib::Request& request)
         "INSERT INTO decoy_detections(decoy_id, decoy_name, kind, arrival, delivery_id, "
         "ip_hash, user_agent, method, path, host, created_at, property_id, source, metadata, "
         "unified_score, threat_category) VALUES(NULL, '', 'sensor', '', '', ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)",
-        Sha256Hex("klyro-api-detect:" + request.remote_addr), userAgent, method, path, now,
+        Sha256Hex("klyro-api-detect:" + ClientIpAddress(request)), userAgent, method, path, now,
         propertyValue, source, metadata, score, category);
     const std::int64_t id = db.LastInsertId();
     return Ok({

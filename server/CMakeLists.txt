@@ -26,6 +26,7 @@ add_executable(klyro-backend
     src/Decoys.cpp
     src/EdgeSensor.cpp
     src/ResponseActions.cpp
+    src/Roles.cpp
 )
 target_include_directories(klyro-backend PRIVATE src)
 target_link_libraries(klyro-backend

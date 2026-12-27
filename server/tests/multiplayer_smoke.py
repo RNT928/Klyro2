@@ -381,8 +381,11 @@ def captcha_signals(challenge, action, bot=False):
     return signals
 
 
-def captcha_solve(base, action, mode="checkbox", site_key="klyro-web", bot=False, cdata=""):
+def captcha_solve(base, action, mode="checkbox", site_key="klyro-web", bot=False, cdata="",
+                  extra_headers=None):
     headers = captcha_headers(bot)
+    if extra_headers:
+        headers.update(extra_headers)
     status, challenge_text, _ = raw_request(
         base, "/api/v1/captcha/challenge?siteKey=" + urllib.parse.quote(site_key) +
         "&protocolVersions=1",
@@ -427,8 +430,9 @@ def captcha_solve(base, action, mode="checkbox", site_key="klyro-web", bot=False
     return status, payload, challenge, signals_json, signals_hash
 
 
-def captcha_token(base, action, mode="checkbox", cdata=""):
-    status, payload, _, _, _ = captcha_solve(base, action, mode=mode, cdata=cdata)
+def captcha_token(base, action, mode="checkbox", cdata="", extra_headers=None):
+    status, payload, _, _, _ = captcha_solve(base, action, mode=mode, cdata=cdata,
+                                             extra_headers=extra_headers)
     assert status == 200 and payload.get("success") is True and payload.get("token"), (status, payload)
     return payload["token"]
 
@@ -550,6 +554,10 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
             )
             assert status == 200 and payload.get("token"), (status, payload)
             assert payload["role"] == expected_role, (username, payload)
+            if expected_role == "admin":
+                assert {"roles.manage", "users.manage"} <= set(payload["permissions"]), payload
+            else:
+                assert payload["permissions"] == [], payload
             tokens.append(payload["token"])
             user_ids.append(payload["id"])
 
@@ -1932,6 +1940,28 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
                                           {"username": "first_player", "password": "test-password-123",
                                            "captchaToken": admin_login_token})
         assert status == 200 and admin_web_login["role"] == "admin" and admin_web_login["token"], (status, admin_web_login)
+
+        # A proxy overwrites X-Real-IP with the visitor address and connects from a
+        # pool whose peer address changes. A token minted for one visitor address
+        # must still work on the next request with the same X-Real-IP, and must
+        # fail when the address differs.
+        status, proxy_value, _, _, _ = captcha_solve(
+            base, "login", extra_headers={"X-Real-IP": "203.0.113.9"})
+        assert status == 200 and proxy_value["success"] is True and proxy_value["token"], (status, proxy_value)
+        proxy_token = proxy_value["token"]
+        proxy_status, proxy_text, _ = raw_request(
+            base, "/api/v1/auth/web/login", "POST",
+            body={"username": "web_player", "password": "test-password-123"},
+            headers={"X-Klyro-Captcha-Token": proxy_token, "X-Real-IP": "203.0.113.9"},
+        )
+        proxy_login = json.loads(proxy_text)
+        assert proxy_status == 200 and proxy_login["token"], (proxy_status, proxy_login)
+        status, wrong_address = request(
+            base, "/api/v1/auth/web/login", "POST",
+            {"username": "web_player", "password": "test-password-123",
+             "captchaToken": captcha_token(base, "login", extra_headers={"X-Real-IP": "203.0.113.10"})},
+        )
+        assert status == 403 and wrong_address.get("reason") == "ip_mismatch", (status, wrong_address)
 
         # An automated browser is blocked. This runs last because a strong verdict
         # feeds the suspicion ledger, and the next challenge costs more.
@@ -3464,6 +3494,133 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         assert status == 400, status
         status, _ = request(base, "/api/v1/admin/actors/does-not-exist", token=tokens[0])
         assert status == 404, status
+
+        # ---------- Roles and permissions ----------
+        status, me_admin = request(base, "/api/v1/users/me", token=tokens[0])
+        assert status == 200 and me_admin["role"] == "admin", (status, me_admin)
+        assert {"roles.manage", "users.manage", "captcha.manage", "decoys.manage"} <= set(me_admin["permissions"]), me_admin
+        status, me_user = request(base, "/api/v1/users/me", token=tokens[1])
+        assert status == 200 and me_user["role"] == "user" and me_user["permissions"] == [], me_user
+        status, forbidden = request(base, "/api/v1/admin/roles", token=tokens[1])
+        assert status == 403, (status, forbidden)
+        status, forbidden = request(base, "/api/v1/admin/users", token=tokens[1])
+        assert status == 403, (status, forbidden)
+
+        status, roles = request(base, "/api/v1/admin/roles", token=tokens[0])
+        assert status == 200, (status, roles)
+        by_name = {role["name"]: role for role in roles["roles"]}
+        assert {"admin", "moderator", "user", "shop"} <= set(by_name), by_name
+        permission_keys = {item["key"] for item in roles["permissions"]}
+        assert {"decoys.view", "roles.manage", "users.manage"} <= permission_keys, permission_keys
+        assert set(by_name["admin"]["permissions"]) == permission_keys, by_name["admin"]
+        assert by_name["admin"]["editable"] is False and by_name["admin"]["deletable"] is False, by_name["admin"]
+        assert "decoys.view" in by_name["moderator"]["permissions"], by_name["moderator"]
+        assert "roles.manage" not in by_name["moderator"]["permissions"], by_name["moderator"]
+        assert by_name["user"]["permissions"] == [] and by_name["user"]["editable"] is False, by_name["user"]
+
+        # The admin, user, and shop roles stay fixed.
+        status, payload = request(base, "/api/v1/admin/roles/admin", "PATCH",
+                                  {"permissions": ["decoys.view"]}, tokens[0])
+        assert status == 403, (status, payload)
+        status, payload = request(base, "/api/v1/admin/roles/user", "PATCH",
+                                  {"permissions": ["decoys.view"]}, tokens[0])
+        assert status == 403, (status, payload)
+        status, payload = request(base, "/api/v1/admin/roles/admin", "DELETE", {}, tokens[0])
+        assert status == 403, (status, payload)
+
+        # Custom role: validation, create, assign, enforce, edit, and delete.
+        status, payload = request(base, "/api/v1/admin/roles", "POST",
+                                  {"name": "Bad Name", "permissions": []}, tokens[0])
+        assert status == 400, (status, payload)
+        status, payload = request(base, "/api/v1/admin/roles", "POST",
+                                  {"name": "bogus_perm", "permissions": ["not.a.permission"]}, tokens[0])
+        assert status == 400, (status, payload)
+        status, role = request(base, "/api/v1/admin/roles", "POST",
+                               {"name": "bot_reader", "label": "Bot reader",
+                                "description": "Reads bot and AI reports.",
+                                "permissions": ["bot.view", "ai.view"]}, tokens[0])
+        assert status == 201 and role["name"] == "bot_reader", (status, role)
+        assert role["permissions"] == ["bot.view", "ai.view"] and role["system"] is False, role
+        status, duplicate = request(base, "/api/v1/admin/roles", "POST",
+                                    {"name": "bot_reader", "permissions": []}, tokens[0])
+        assert status == 409, (status, duplicate)
+
+        status, users = request(base, "/api/v1/admin/users?limit=100", token=tokens[0])
+        assert status == 200 and any(user["id"] == user_ids[1] and user["role"] == "user"
+                                     for user in users["users"]), (status, users)
+        assert any(item["name"] == "bot_reader" for item in users["roles"]), users["roles"]
+        status, assigned = request(base, f"/api/v1/admin/users/{user_ids[1]}/role", "PATCH",
+                                   {"role": "bot_reader"}, tokens[0])
+        assert status == 200 and assigned["role"] == "bot_reader", (status, assigned)
+        assert set(assigned["permissions"]) == {"bot.view", "ai.view"}, assigned
+        status, payload = request(base, f"/api/v1/admin/users/{user_ids[0]}/role", "PATCH",
+                                  {"role": "user"}, tokens[0])
+        assert status == 403, (status, payload)
+
+        status, bot_summary = request(base, "/api/v1/admin/bot/summary", token=tokens[1])
+        assert status == 200, (status, bot_summary)
+        status, ai_summary = request(base, "/api/v1/admin/ai/summary", token=tokens[1])
+        assert status == 200, (status, ai_summary)
+        status, denied = request(base, "/api/v1/admin/edge/requests", token=tokens[1])
+        assert status == 403 and "edge.view" in denied.get("error", ""), (status, denied)
+        status, denied = request(base, "/api/v1/admin/roles", token=tokens[1])
+        assert status == 403, (status, denied)
+        status, me_bot = request(base, "/api/v1/users/me", token=tokens[1])
+        assert status == 200 and me_bot["role"] == "bot_reader" and me_bot["permissions"] == ["bot.view", "ai.view"], me_bot
+
+        status, edited = request(base, "/api/v1/admin/roles/bot_reader", "PATCH",
+                                 {"label": "Bot reviewer", "permissions": ["bot.view"]}, tokens[0])
+        assert status == 200 and edited["label"] == "Bot reviewer" and edited["permissions"] == ["bot.view"], (status, edited)
+        status, denied = request(base, "/api/v1/admin/ai/summary", token=tokens[1])
+        assert status == 403, (status, denied)
+
+        status, payload = request(base, "/api/v1/admin/roles/bot_reader", "DELETE", {}, tokens[0])
+        assert status == 409, (status, payload)
+        status, restored = request(base, f"/api/v1/admin/users/{user_ids[1]}/role", "PATCH",
+                                   {"role": "user"}, tokens[0])
+        assert status == 200 and restored["role"] == "user" and restored["permissions"] == [], (status, restored)
+        status, deleted = request(base, "/api/v1/admin/roles/bot_reader", "DELETE", {}, tokens[0])
+        assert status == 200 and deleted["deleted"] == "bot_reader", (status, deleted)
+        status, payload = request(base, f"/api/v1/admin/users/{user_ids[1]}/role", "PATCH",
+                                  {"role": "bot_reader"}, tokens[0])
+        assert status == 400, (status, payload)
+
+        # A role manager cannot grant permissions it does not have.
+        status, role_manager = request(base, "/api/v1/admin/roles", "POST",
+                                       {"name": "role_manager", "label": "Role manager",
+                                        "permissions": ["roles.view", "roles.manage"]}, tokens[0])
+        assert status == 201, (status, role_manager)
+        status, assigned = request(base, f"/api/v1/admin/users/{user_ids[1]}/role", "PATCH",
+                                   {"role": "role_manager"}, tokens[0])
+        assert status == 200, (status, assigned)
+        status, denied = request(base, "/api/v1/admin/roles", "POST",
+                                 {"name": "wider", "permissions": ["bot.view"]}, tokens[1])
+        assert status == 403, (status, denied)
+        status, narrower = request(base, "/api/v1/admin/roles", "POST",
+                                   {"name": "viewer", "permissions": ["roles.view"]}, tokens[1])
+        assert status == 201 and narrower["permissions"] == ["roles.view"], (status, narrower)
+        status, deleted = request(base, "/api/v1/admin/roles/viewer", "DELETE", {}, tokens[1])
+        assert status == 200 and deleted["deleted"] == "viewer", (status, deleted)
+        status, restored = request(base, f"/api/v1/admin/users/{user_ids[1]}/role", "PATCH",
+                                   {"role": "user"}, tokens[0])
+        assert status == 200, (status, restored)
+        status, deleted = request(base, "/api/v1/admin/roles/role_manager", "DELETE", {}, tokens[0])
+        assert status == 200 and deleted["deleted"] == "role_manager", (status, deleted)
+
+        # The moderator role can read moderation actions but cannot change access.
+        status, moderator_assigned = request(base, f"/api/v1/admin/users/{user_ids[1]}/role", "PATCH",
+                                             {"role": "moderator"}, tokens[0])
+        assert status == 200 and "moderation.manage" in moderator_assigned["permissions"], (status, moderator_assigned)
+        status, moderate = request(base, "/api/v1/admin/moderation/actions", token=tokens[1])
+        assert status == 200, (status, moderate)
+        status, denied = request(base, "/api/v1/admin/roles", token=tokens[1])
+        assert status == 403, (status, denied)
+        status, denied = request(base, f"/api/v1/admin/users/{user_ids[0]}/role", "PATCH",
+                                 {"role": "moderator"}, tokens[1])
+        assert status == 403, (status, denied)
+        status, restored = request(base, f"/api/v1/admin/users/{user_ids[1]}/role", "PATCH",
+                                   {"role": "user"}, tokens[0])
+        assert status == 200, (status, restored)
 
         status, game = request(
             base, "/api/v1/games", "POST",

@@ -5,7 +5,7 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 ## Features
 
 - User registration and secure token-based login
-- User profiles and admin roles
+- User profiles, admin roles, and per-area permissions
 - Game creation, discovery, visits, and server assignment
 - Shared server-backed game rooms with live multiplayer avatar presence, push room updates over Server-Sent Events, and proximity chat
 - Asset moderation, inventory, purchasing, and balances
@@ -31,7 +31,8 @@ A C++26 Roblox-style platform with a REST backend and an OpenGL desktop client.
 - Klyro-owned edge sensor: a first-party request filter in front of the website routes that reports search and AI crawlers, scripted HTTP clients, and forged crawler identities, with forward-confirmed reverse DNS checks, a 60-second config cache, sample rate and excluded path controls, and optional Monitor/Enforce clearance on protected paths
 - Klyro-owned verified agents: Web Bot Auth Ed25519 signatures, Personal Agent Protocol delegated sessions, published IP ranges with reverse DNS, forged-proof scoring, category-based enforcement exceptions, and a trust report API with overview, per-agent counts, handshakes, and filtered detections across 24h, 7d, and 30d windows
 - Klyro-owned decoys: hidden honeypot links and API endpoint decoys on a shared decoy domain or verified custom domains, four trigger actions (log, block, poison, redirect), per-method access rules, request-body capture with attack signatures and MITRE ATT&CK hints, click limits and expiry dates, retained decoy detections, activity counts, authenticated delivery receipts with producer checkpoints, and access breakdowns by arrival source
-- Klyro-owned admin web console at `/admin`: admin sign-in, overview, decoy create/edit/pause/resume/copy/delete, detections with body, signature, score, and MITRE details, custom domains with DNS records and verification, API keys and properties, the verified agent trust report with key import, edge sensor settings and requests, bot detection views, AI detections reports, captcha settings and preview, and enforcement and actor views
+- Klyro-owned roles and permissions: named roles built from per-area permissions, seeded `admin`, `moderator`, `user`, and `shop` roles, custom role create/edit/delete, role assignment on `/admin/users`, last-admin and self-change guards, and permission checks on every admin endpoint
+- Klyro-owned admin web console at `/admin`: admin sign-in, overview, decoy create/edit/pause/resume/copy/delete, detections with body, signature, score, and MITRE details, custom domains with DNS records and verification, API keys and properties, the verified agent trust report with key import, edge sensor settings and requests, bot detection views, AI detections reports, captcha settings and preview, enforcement and actor views, user role assignment, and a role permission editor
 - Klyro-owned browser accounts: `/login` and `/signup` pages with sign-in, account creation, a signed-in account view, sign-out, and navigation links; the desktop sign-in endpoints stay unchanged
 - Klyro-owned Klyro Captcha: a C++20 proof-of-work and browser-signal challenge engine ported line by line from a full reference design, with adaptive challenge cost, 11 weighted detection categories, noisy-OR scoring, dispositive and corroboration floors, experimental observations, and a 36-language widget; checkbox and invisible modes, HMAC-SHA256 single-use v2 tokens bound to site key, host, action, cdata, and keyed address, token verify and siteverify endpoints, compatibility routes (`/api/pow/challenge`, `/api/verify`, `/api/score`, `/api/token/verify`, `/siteverify`, `/turnstile/v0/siteverify`, `/recaptcha/api/siteverify`) and widget script aliases, plus `/admin/captcha` settings, stats, live preview, and secret rotation
 - Scoped Klyro API keys with `detections:read`, `detections:write`, `domains:read`, `domains:write`, `decoy-delivery:write`, and `automation:read`: optional or required property binding, one-time key reveal, expiry, revocation, last-used tracking, key validation, and key-authenticated detection reads, sensor submission, custom domain management, and an Automation Read API
@@ -246,6 +247,7 @@ release branch with pull requests and the validation check.
 | Edge sensor | `POST /api/v1/edge/clearance`, `GET/PUT /api/v1/admin/edge/config`, `GET /api/v1/admin/edge/requests`, `GET /api/v1/admin/edge/summary` |
 | Verified agents | `GET /api/v1/admin/verified-agents/overview`, `GET /api/v1/admin/verified-agents/agents`, `GET /api/v1/admin/verified-agents/handshakes`, `GET /api/v1/admin/verified-agents/detections`, `GET/POST /api/v1/admin/verified-agents/keys` |
 | Admin console | `GET /admin`, `GET /admin/*` (static admin console; signs in through the session API) |
+| Roles and permissions | `GET/POST /api/v1/admin/roles`, `PUT/PATCH/DELETE /api/v1/admin/roles/:name`, `GET /api/v1/admin/users`, `PUT/PATCH /api/v1/admin/users/:id/role` |
 | Decoys (links and endpoints) | `GET/POST /api/v1/admin/decoys`, `GET/PATCH/DELETE /api/v1/admin/decoys/:id`, `GET /api/v1/admin/decoys/:id/detections`, `GET /api/v1/admin/decoy-detections` |
 | Endpoint metrics and actor history | `GET /api/v1/admin/endpoint-metrics`, `GET /api/v1/admin/decoy-detections/:id/context` |
 | Decoy hosting and measurement | `GET/POST /api/v1/admin/decoy-domains`, `POST /api/v1/admin/decoy-domains/:id/verify`, `DELETE /api/v1/admin/decoy-domains/:id`, `GET/POST /api/v1/admin/properties`, `GET/POST /api/v1/admin/api-keys`, `DELETE /api/v1/admin/api-keys/:id`, `POST /api/v1/decoy-deliveries` |
@@ -292,6 +294,22 @@ sends a new `state` event when players join, move, leave, or send a nearby
 message. Streams send a heartbeat every 10 seconds and close after two minutes;
 the client reconnects as needed. The desktop client sends positions about ten
 times per second and reads room updates from this stream instead of polling.
+Admin routes check a permission instead of the role name alone. The seeded
+`admin` role has every permission, `moderator` reads admin pages and manages
+moderation, and `user` and `shop` have none. `GET /api/v1/admin/roles` lists the
+roles and the permission catalog, `POST /api/v1/admin/roles` creates custom
+roles, `PUT`/`PATCH`/`DELETE /api/v1/admin/roles/:name` edits or deletes them,
+and `PATCH /api/v1/admin/users/:id/role` assigns a role. The last admin cannot
+be demoted, users cannot change their own role, and a non-admin cannot grant
+permissions it does not have. The first user account that signs up becomes
+`admin`; later accounts get `user`.
+
+The server reads the visitor address from `X-Real-IP` (then
+`CF-Connecting-IP` and the first `X-Forwarded-For` address) and falls back to
+the socket peer. This keeps captcha token address binding and rate limits
+stable behind a proxy whose peer address changes, as on Railway. Set
+`KLYRO_TRUST_PROXY_HEADERS=0` to ignore forwarded headers.
+
 The server runs the ordered SQL migrations in `server/migrations` before accepting
 requests. Uploaded files live in the persistent `/data/assets` directory.
 
@@ -497,8 +515,8 @@ payloads, policy, history restore, and all limits.
 The website has browser account pages at `/login` and `/signup`. They sign in
 and sign up through `POST /api/v1/auth/web/login` and
 `POST /api/v1/auth/web/signup`, keep the user session in local storage, show
-the signed-in account with a sign-out button, and link to `/admin` for admin
-accounts. When Klyro Captcha is enabled, those pages and the admin sign-in card
+the signed-in account with a sign-out button, and link to `/admin` when the
+account has admin access. When Klyro Captcha is enabled, those pages and the admin sign-in card
 show a Klyro Captcha check. The engine is a C++20 port of a full proof-of-work
 and browser-signal design. It issues a signed challenge whose cost adapts to
 suspicion, IP type, and request rate; collects browser signals; scores 11
@@ -852,15 +870,23 @@ The backend serves the Klyro admin console at `/admin` from static files in
 `server/web` (`admin.html`, `admin.css`, `admin.js`). Deep links such as
 `/admin/decoys`, `/admin/detections`, `/admin/verified-agents/detections`,
 `/admin/edge`, `/admin/bot`, `/admin/settings/custom-domains`,
-`/admin/settings/api-keys`, and `/admin/settings/properties` all serve the
-console.
+`/admin/settings/api-keys`, `/admin/settings/properties`, `/admin/users`, and
+`/admin/roles` all serve the console.
 
 The first user account created gets the `admin` role. Every later account gets
 the `user` role. Databases that already contain user accounts keep their
-current roles. Sign in with a Klyro account that has the `admin` role. The console calls the same session login API, stores the session
-token in `sessionStorage` for the tab, and sends it as a Bearer token to the
-admin JSON API. Non-admin accounts are refused. The console never accepts API keys for admin routes and stores no API
-key after its one-time reveal dialog.
+current roles. A role is a named set of permissions. The `admin` role always
+has every permission; `moderator` can read admin pages and manage moderation;
+`user` and `shop` have no admin permissions. Assign roles on `/admin/users` and
+edit role permissions on `/admin/roles`. Sign in with a Klyro account whose role
+has at least one permission (the `admin` role has all). The console calls the
+same session login API, stores the session token in `sessionStorage` for the
+tab, and sends it as a Bearer token to the admin JSON API. Accounts without
+admin access are refused. The session and `GET /api/v1/users/me` include a
+`permissions` array. The console hides pages the role cannot use, and the
+server checks the matching permission on every admin endpoint. The console
+never accepts API keys for admin routes and stores no API key after its
+one-time reveal dialog.
 
 Pages cover:
 

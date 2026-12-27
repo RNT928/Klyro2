@@ -15,6 +15,32 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 
+  function userPermissions(user) {
+    if (!user) return [];
+    if (Array.isArray(user.permissions)) return user.permissions;
+    return user.role === "admin" ? ["admin"] : [];
+  }
+
+  function hasConsoleAccess(user) {
+    return Boolean(user) && (user.role === "admin" || userPermissions(user).length > 0);
+  }
+
+  function can(permission) {
+    if (!state.user) return false;
+    if (state.user.role === "admin") return true;
+    return userPermissions(state.user).includes(permission);
+  }
+
+  function applyNavPermissions() {
+    $$(".sidebar a[data-perm]").forEach((link) => {
+      link.hidden = !can(link.dataset.perm);
+    });
+    $$(".sidebar .nav-group").forEach((group) => {
+      const links = $$("a[data-route]", group);
+      group.hidden = links.length > 0 && links.every((link) => link.hidden);
+    });
+  }
+
   const STATE_LABELS = {
     live: ["Live", "badge-ok"],
     paused: ["Paused", "badge-warn"],
@@ -261,6 +287,7 @@
     $("#login-view").hidden = true;
     $("#app-view").hidden = false;
     $("#admin-user").textContent = (user.displayName || user.username || "Admin") + " · " + (user.role || "admin");
+    applyNavPermissions();
     handleRoute();
   }
 
@@ -380,8 +407,8 @@
         anonymous: true,
         body: { username, password, captchaToken },
       });
-      if (!result || result.role !== "admin") {
-        errorBox.textContent = "This account does not have the admin role.";
+      if (!hasConsoleAccess(result)) {
+        errorBox.textContent = "This account does not have admin access.";
         errorBox.hidden = false;
         resetLoginCaptcha();
         return;
@@ -504,6 +531,8 @@
     if (path === "/admin/settings/custom-domains" || path === "/admin/domains") return { key: "domains" };
     if (path === "/admin/settings/api-keys" || path === "/admin/api-keys") return { key: "api-keys" };
     if (path === "/admin/settings/properties" || path === "/admin/properties") return { key: "properties" };
+    if (path === "/admin/users") return { key: "users" };
+    if (path === "/admin/roles") return { key: "roles" };
     return { key: "not-found" };
   }
 
@@ -522,7 +551,27 @@
     domains: "Custom domains",
     "api-keys": "API keys",
     properties: "Properties",
+    users: "Users",
+    roles: "Roles",
     "not-found": "Not found",
+  };
+
+  const ROUTE_PERMISSIONS = {
+    decoys: "decoys.view",
+    detections: "decoys.view",
+    verified: "verified_agents.view",
+    edge: "edge.view",
+    bot: "bot.view",
+    ai: "ai.view",
+    captcha: "captcha.view",
+    enforcement: "enforcement.view",
+    actors: "actors.view",
+    actor: "actors.view",
+    domains: "decoys.view",
+    "api-keys": "settings.view",
+    properties: "settings.view",
+    users: "users.view",
+    roles: "roles.view",
   };
 
   const RENDERERS = {
@@ -540,6 +589,8 @@
     domains: renderDomains,
     "api-keys": renderApiKeys,
     properties: renderProperties,
+    users: renderUsers,
+    roles: renderRoles,
     "not-found": renderNotFound,
   };
 
@@ -576,6 +627,13 @@
     });
     const seq = ++state.renderSeq;
     const view = $("#view");
+    const required = ROUTE_PERMISSIONS[route.key];
+    if (required && !can(required)) {
+      view.innerHTML = pageHead(title, "You do not have permission to open this page.") +
+        `<div class="banner banner-danger" role="alert">Your role does not include the ${esc(required)} permission.</div><a class="btn btn-primary" href="/admin" data-link>Back to overview</a>`;
+      view.removeAttribute("aria-busy");
+      return;
+    }
     view.setAttribute("aria-busy", "true");
     try {
       await RENDERERS[route.key](view, route, seq);
@@ -609,15 +667,22 @@
   async function renderOverview(view, route, seq) {
     view.innerHTML = pageHead("Overview", "Live protection status across decoys, detections, verified agents, the edge sensor, and bot detection.") +
       `<p class="muted">Loading overview…</p>`;
-    const [decoys, detections, verified, edge, bot, domains] = await Promise.all([
-      api("/api/v1/admin/decoys?page_size=100"),
-      api("/api/v1/admin/decoy-detections?page_size=1"),
-      api("/api/v1/admin/verified-agents/overview?period=24h"),
-      api("/api/v1/admin/edge/summary"),
-      api("/api/v1/admin/bot/summary"),
-      api("/api/v1/admin/decoy-domains?page_size=100"),
+    const callIf = (permission, path) => can(permission) ? api(path) : Promise.resolve(null);
+    const [decoysRaw, detectionsRaw, verifiedRaw, edgeRaw, botRaw, domainsRaw] = await Promise.all([
+      callIf("decoys.view", "/api/v1/admin/decoys?page_size=100"),
+      callIf("decoys.view", "/api/v1/admin/decoy-detections?page_size=1"),
+      callIf("verified_agents.view", "/api/v1/admin/verified-agents/overview?period=24h"),
+      callIf("edge.view", "/api/v1/admin/edge/summary"),
+      callIf("bot.view", "/api/v1/admin/bot/summary"),
+      callIf("decoys.view", "/api/v1/admin/decoy-domains?page_size=100"),
     ]);
     if (!isCurrent(seq)) return;
+    const decoys = decoysRaw || { items: [], total: 0 };
+    const detections = detectionsRaw || { total: 0 };
+    const verified = verifiedRaw || {};
+    const edge = edgeRaw || {};
+    const bot = botRaw || {};
+    const domains = domainsRaw || { items: [] };
     const items = Array.isArray(decoys.items) ? decoys.items : [];
     const live = items.filter((item) => item.state === "live").length;
     const endpointCount = items.filter((item) => item.decoy_type === "endpoint").length;
@@ -3908,6 +3973,249 @@
     }
   }
 
+  // ---------- Users ----------
+
+  async function renderUsers(view, route, seq) {
+    const search = new URLSearchParams(location.search).get("search") || "";
+    view.innerHTML = pageHead("Users", "Assign a role to each account. A role decides which admin pages and actions the account can use.") + `
+      <form class="toolbar" id="users-search" role="search" aria-label="Search users">
+        <div class="field" style="flex:1 1 220px;margin:0"><label for="users-search-input">Search</label><input id="users-search-input" name="search" type="text" maxlength="64" value="${esc(search)}" placeholder="Username or display name"></div>
+        <div class="toolbar-actions"><button type="submit" class="btn btn-primary">Search</button></div>
+      </form>
+      <div id="users-list"><div class="empty">Loading users…</div></div>`;
+
+    $("#users-search", view)?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const value = String(new FormData(event.currentTarget).get("search") || "").trim();
+      navigate("/admin/users" + (value ? "?search=" + encodeURIComponent(value) : ""));
+    });
+
+    const list = $("#users-list", view);
+    if (!list) return;
+    try {
+      const data = await api("/api/v1/admin/users?limit=100&search=" + encodeURIComponent(search));
+      if (!isCurrent(seq) || !$("#users-list", view)) return;
+      const users = Array.isArray(data.users) ? data.users : [];
+      const roles = Array.isArray(data.roles) ? data.roles : [];
+      const roleOptions = roles.map((role) => [role.name, role.label + " (" + role.name + ")"]);
+      const canManage = can("users.manage");
+      list.innerHTML = tableHtml([
+        { key: "username", label: "Username" }, { key: "displayName", label: "Display name" },
+        { key: "role", label: "Role" }, { key: "joined", label: "Joined" },
+      ], users.map((user) => {
+        const editable = canManage && user.id !== state.user.id;
+        const roleCell = editable
+          ? `<select data-user-id="${user.id}" data-current-role="${esc(user.role)}" aria-label="Role for ${esc(user.username)}">${options(roleOptions, user.role)}</select>`
+          : `${esc(user.role)}${user.id === state.user.id ? ` <span class="muted small">(you)</span>` : ""}`;
+        return {
+          username: `<span class="cell-main">${esc(user.username)}</span>`,
+          displayName: esc(user.displayName || "—"),
+          role: roleCell,
+          joined: fmtDate(user.createdAt),
+        };
+      }), "Users", search ? "No users match this search." : "No users found.");
+
+      $$("select[data-user-id]", list).forEach((select) => {
+        select.addEventListener("change", async () => {
+          const previous = select.dataset.currentRole;
+          const next = select.value;
+          select.disabled = true;
+          try {
+            await api("/api/v1/admin/users/" + encodeURIComponent(select.dataset.userId) + "/role", {
+              method: "PATCH",
+              body: { role: next },
+            });
+            select.dataset.currentRole = next;
+            notify("Role updated.");
+          } catch (error) {
+            select.value = previous;
+            notify(error.message || "Could not change the role.", "error");
+          } finally {
+            if (select.isConnected) select.disabled = false;
+          }
+        });
+      });
+    } catch (error) {
+      if (isCurrent(seq) && $("#users-list", view)) {
+        list.innerHTML = `<div class="banner banner-danger" role="alert">${esc(error.message)}</div>`;
+      }
+    }
+  }
+
+  // ---------- Roles ----------
+
+  function permissionChecksHtml(permissions, selected, disabled) {
+    const chosen = new Set(Array.isArray(selected) ? selected : []);
+    const groups = new Map();
+    for (const permission of permissions) {
+      const group = permission.group || "Other";
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(permission);
+    }
+    return Array.from(groups.entries()).map(([group, items]) => `
+      <fieldset style="border:1px solid rgba(128,128,128,.28);border-radius:8px;padding:10px 12px;margin:0 0 10px">
+        <legend class="muted small" style="padding:0 6px">${esc(group)}</legend>
+        <div style="display:grid;gap:8px">
+          ${items.map((permission) => `
+            <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px">
+              <input type="checkbox" name="permission" value="${esc(permission.key)}" ${chosen.has(permission.key) ? "checked" : ""} ${disabled ? "disabled" : ""}>
+              <span><strong>${esc(permission.label)}</strong> <code>${esc(permission.key)}</code><br><span class="muted small">${esc(permission.description)}</span></span>
+            </label>`).join("")}
+        </div>
+      </fieldset>`).join("");
+  }
+
+  function roleCardHtml(role, permissions, canManage) {
+    const editable = Boolean(role.editable) && canManage;
+    let note = "";
+    if (role.name === "admin") note = bannerHtml("The administrator role always has every permission.", "info");
+    else if (!role.editable) note = bannerHtml("This role is fixed and cannot be changed.", "info");
+    const fields = editable ? `
+      <div class="field" style="margin:0 0 10px"><label for="role-label-${esc(role.name)}">Label</label><input id="role-label-${esc(role.name)}" name="label" type="text" maxlength="60" required value="${esc(role.label)}"></div>
+      <div class="field" style="margin:0 0 10px"><label for="role-desc-${esc(role.name)}">Description</label><input id="role-desc-${esc(role.name)}" name="description" type="text" maxlength="240" value="${esc(role.description || "")}"></div>` : "";
+    const checks = role.name === "admin"
+      ? permissionChecksHtml(permissions, permissions.map((permission) => permission.key), true)
+      : (role.name === "user" || role.name === "shop")
+        ? `<p class="card-sub" style="margin:0">This role has no admin permissions.</p>`
+        : permissionChecksHtml(permissions, role.permissions, !editable);
+    const actions = editable
+      ? `<div class="toolbar-actions" style="margin-top:10px"><button type="submit" class="btn btn-primary btn-sm">Save role</button>${role.deletable ? `<button type="button" class="btn btn-danger btn-sm" data-delete-role="${esc(role.name)}">Delete role</button>` : ""}</div>
+         <p class="form-error" data-role-error role="alert" hidden></p>`
+      : "";
+    return `<section class="card" aria-labelledby="role-title-${esc(role.name)}" data-role-card="${esc(role.name)}">
+      <div class="subhead">
+        <h2 id="role-title-${esc(role.name)}">${esc(role.label)} <code>${esc(role.name)}</code> ${role.system ? badgeHtml("System", "badge") : ""}</h2>
+        <span class="muted small">${fmtNumber(role.userCount)} ${role.userCount === 1 ? "user" : "users"}</span>
+      </div>
+      ${note}
+      <form data-role-form="${esc(role.name)}" novalidate>
+        ${fields}
+        ${checks}
+        ${actions}
+      </form>
+    </section>`;
+  }
+
+  async function renderRoles(view, route, seq) {
+    view.innerHTML = pageHead("Roles", "A role is a named set of permissions. Assign roles to users on the Users page.") +
+      `<div id="roles-list"><div class="empty">Loading roles…</div></div>`;
+
+    async function load() {
+      const list = $("#roles-list", view);
+      if (!list) return;
+      try {
+        const data = await api("/api/v1/admin/roles");
+        if (!isCurrent(seq) || !$("#roles-list", view)) return;
+        const roles = Array.isArray(data.roles) ? data.roles : [];
+        const permissions = Array.isArray(data.permissions) ? data.permissions : [];
+        const canManage = can("roles.manage");
+        const createForm = canManage ? `
+          <section class="card" aria-labelledby="role-create-title">
+            <h2 id="role-create-title">Create role</h2>
+            <p class="card-sub">Use a short lowercase name. Pick the permissions the new role should grant.</p>
+            <form id="role-create-form" novalidate>
+              <div class="field" style="margin:0 0 10px"><label for="role-new-name">Name</label><input id="role-new-name" name="name" type="text" maxlength="32" required pattern="[a-z][a-z0-9_-]{1,31}" placeholder="e.g. reviewer"></div>
+              <div class="field" style="margin:0 0 10px"><label for="role-new-label">Label</label><input id="role-new-label" name="label" type="text" maxlength="60" placeholder="e.g. Reviewer"></div>
+              <div class="field" style="margin:0 0 10px"><label for="role-new-description">Description</label><input id="role-new-description" name="description" type="text" maxlength="240"></div>
+              ${permissionChecksHtml(permissions, [], false)}
+              <p class="form-error" id="role-create-error" role="alert" hidden></p>
+              <button type="submit" class="btn btn-primary btn-sm" id="role-create-submit">Create role</button>
+            </form>
+          </section>` : "";
+        list.innerHTML = createForm + roles.map((role) => roleCardHtml(role, permissions, canManage)).join("");
+
+        const createRoleForm = $("#role-create-form", list);
+        if (createRoleForm) {
+          createRoleForm.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            const errorBox = $("#role-create-error", form);
+            const submit = $("#role-create-submit", form);
+            errorBox.hidden = true;
+            const data = new FormData(form);
+            const name = String(data.get("name") || "").trim();
+            const label = String(data.get("label") || "").trim();
+            const description = String(data.get("description") || "").trim();
+            const selected = $$('input[name="permission"]:checked', form).map((input) => input.value);
+            if (!name) {
+              errorBox.textContent = "Role name is required.";
+              errorBox.hidden = false;
+              return;
+            }
+            submit.disabled = true;
+            try {
+              const body = { name, permissions: selected };
+              if (label) body.label = label;
+              if (description) body.description = description;
+              await api("/api/v1/admin/roles", { method: "POST", body });
+              notify("Role created.");
+              await load();
+            } catch (error) {
+              errorBox.textContent = error.message || "Could not create the role.";
+              errorBox.hidden = false;
+              if (submit.isConnected) submit.disabled = false;
+            }
+          });
+        }
+
+        $$("form[data-role-form]", list).forEach((form) => {
+          form.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const roleName = form.dataset.roleForm;
+            const errorBox = $("[data-role-error]", form);
+            const submit = $('button[type="submit"]', form);
+            if (errorBox) errorBox.hidden = true;
+            const data = new FormData(form);
+            const body = {
+              label: String(data.get("label") || "").trim(),
+              description: String(data.get("description") || "").trim(),
+              permissions: $$('input[name="permission"]:checked', form).map((input) => input.value),
+            };
+            if (submit) submit.disabled = true;
+            try {
+              await api("/api/v1/admin/roles/" + encodeURIComponent(roleName), { method: "PATCH", body });
+              notify("Role saved.");
+              await load();
+            } catch (error) {
+              if (errorBox) {
+                errorBox.textContent = error.message || "Could not save the role.";
+                errorBox.hidden = false;
+              }
+              if (submit && submit.isConnected) submit.disabled = false;
+            }
+          });
+        });
+
+        $$("[data-delete-role]", list).forEach((button) => {
+          button.addEventListener("click", async () => {
+            const roleName = button.dataset.deleteRole;
+            const ok = await confirmDialog({
+              title: "Delete role",
+              message: "Delete the role \"" + roleName + "\"? This works only when no user has the role.",
+              confirmLabel: "Delete role",
+              danger: true,
+            });
+            if (!ok) return;
+            button.disabled = true;
+            try {
+              await api("/api/v1/admin/roles/" + encodeURIComponent(roleName), { method: "DELETE" });
+              notify("Role deleted.");
+              await load();
+            } catch (error) {
+              notify(error.message || "Could not delete the role.", "error");
+              if (button.isConnected) button.disabled = false;
+            }
+          });
+        });
+      } catch (error) {
+        if (isCurrent(seq) && $("#roles-list", view)) {
+          list.innerHTML = `<div class="banner banner-danger" role="alert">${esc(error.message)}</div>`;
+        }
+      }
+    }
+    await load();
+  }
+
   async function renderNotFound(view, route, seq) {
     if (!isCurrent(seq)) return;
     view.innerHTML = pageHead("Page not found", "That admin page does not exist.") +
@@ -3927,8 +4235,8 @@
     }
     try {
       const user = await api("/api/v1/users/me");
-      if (!user || user.role !== "admin") {
-        endSession("This account does not have the admin role.");
+      if (!hasConsoleAccess(user)) {
+        endSession("This account does not have admin access.");
         return;
       }
       startSession(state.token, user);
