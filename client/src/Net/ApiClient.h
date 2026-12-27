@@ -50,9 +50,10 @@ public:
     ApiClient(std::string host, int port, std::string configurationError = {});
     static bool FetchServerUrlFromGitHub(std::string& serverUrl, std::string& error);
 
-    ApiResult Login(const std::string& username, const std::string& password);
+    ApiResult Login(const std::string& username, const std::string& password,
+                    int keyEvents = 0);
     ApiResult Signup(const std::string& username, const std::string& password,
-                     const std::string& displayName);
+                     const std::string& displayName, int keyEvents = 0);
     ApiResult Logout();
     ApiResult FetchMe();
     ApiResult FetchGames();
@@ -119,10 +120,14 @@ private:
                       const nlohmann::json& body = nlohmann::json::object(),
                       bool authenticated = false,
                       int connectionTimeoutMs = 3000,
-                      int readTimeoutMs = 5000);
+                      int readTimeoutMs = 5000,
+                      const std::vector<std::pair<std::string, std::string>>& extraHeaders =
+                          std::vector<std::pair<std::string, std::string>>());
+    ApiResult AcquireCaptchaToken(const std::string& action, int keyEvents);
     void ParseUser(const nlohmann::json& data);
 
     std::string m_Host;
+    std::string m_Origin;
     std::string m_ConfigurationError;
     int m_Port;
     bool m_SSL = false;
