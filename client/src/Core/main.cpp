@@ -392,6 +392,10 @@ static int RunApp()
 
     Player player;
     Character character;
+    Character avatarPreviewCharacter;
+    float avatarPreviewYaw = 0.0f;
+    float avatarPreviewLastMouseX = 0.0f;
+    bool avatarPreviewDragging = false;
     const float baseWalkSpeed = player.walkSpeed;
     const float baseSprintSpeed = player.sprintSpeed;
     const float baseJumpSpeed = player.jumpSpeed;
@@ -1557,6 +1561,12 @@ static int RunApp()
         double now = glfwGetTime();
         float deltaTime = static_cast<float>(now - lastTime);
         lastTime = now;
+        if (homeScreen && !authScreen && activePage == 4)
+        {
+            avatarPreviewCharacter.Update(glm::vec3(0.0f), deltaTime, true);
+            if (!avatarPreviewDragging)
+                avatarPreviewYaw += deltaTime * 0.35f;
+        }
 
         if (!homeScreen && !gameLaunchPending)
         {
@@ -4095,6 +4105,39 @@ static int RunApp()
             }
         }
 
+        if (!authScreen && homeScreen && activePage == 4 && !reportOpen)
+        {
+            const float previewX = cardStartX + 34.0f;
+            const float previewY = 176.0f;
+            const float previewW = 280.0f;
+            const float previewH = 256.0f;
+            const float viewX = previewX + 8.0f;
+            const float viewY = previewY + 42.0f;
+            const float viewW = previewW - 16.0f;
+            const float viewH = previewH - 50.0f;
+            if (mousePressed && mousePosition.x >= viewX &&
+                mousePosition.x <= viewX + viewW &&
+                mousePosition.y >= viewY && mousePosition.y <= viewY + viewH)
+            {
+                avatarPreviewDragging = true;
+                avatarPreviewLastMouseX = mousePosition.x;
+                mousePressed = false;
+            }
+            if (avatarPreviewDragging)
+            {
+                if (!mouseDown)
+                {
+                    avatarPreviewDragging = false;
+                }
+                else
+                {
+                    avatarPreviewYaw +=
+                        (mousePosition.x - avatarPreviewLastMouseX) * 0.012f;
+                    avatarPreviewLastMouseX = mousePosition.x;
+                }
+            }
+        }
+
         if (activePage == 10 && homeScreen && mouseDown && !mousePressed &&
             studioDraggingPart && studioSelectedPart >= 0 &&
             static_cast<size_t>(studioSelectedPart) < studioProject.parts.size())
@@ -5852,50 +5895,111 @@ static int RunApp()
                     }
                     else if (activePage == 4)
                     {
-                        const float avatarX = cardStartX + 64.0f;
-                        const float avatarY = 190.0f;
                         const std::string colorName = api.CurrentUser().avatarColor;
-                        glm::vec3 shirtColor(0.28f, 0.48f, 0.90f);
-                        if (colorName == "purple") shirtColor = glm::vec3(0.60f, 0.34f, 0.83f);
-                        else if (colorName == "green") shirtColor = glm::vec3(0.26f, 0.68f, 0.42f);
-                        else if (colorName == "red") shirtColor = glm::vec3(0.84f, 0.30f, 0.30f);
-
                         const float previewX = cardStartX + 34.0f;
                         const float previewY = 176.0f;
                         const float previewW = 280.0f;
                         const float previewH = 256.0f;
                         ui::Card(hud, previewX, previewY, previewW, previewH, ui::field,
                                  14.0f, ui::borderSoft);
+
+                        // Render the live 3D character inside the preview card.
+                        const float viewX = previewX + 8.0f;
+                        const float viewY = previewY + 42.0f;
+                        const float viewW = previewW - 16.0f;
+                        const float viewH = previewH - 50.0f;
+                        hud.End();
+                        const int viewportX = static_cast<int>(std::lround(viewX));
+                        const int viewportW =
+                            std::max(1, static_cast<int>(std::lround(viewW)));
+                        const int viewportH =
+                            std::max(1, static_cast<int>(std::lround(viewH)));
+                        const int viewportTop =
+                            static_cast<int>(std::lround(viewY + chromeHeight));
+                        const int viewportY = screenHeight - viewportTop - viewportH;
+                        glEnable(GL_SCISSOR_TEST);
+                        glViewport(viewportX, viewportY, viewportW, viewportH);
+                        glScissor(viewportX, viewportY, viewportW, viewportH);
+                        glClearColor(0.050f, 0.061f, 0.086f, 1.0f);
+                        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+                        const glm::vec3 previewEye(0.0f, 0.98f, -4.3f);
+                        const glm::vec3 previewTarget(0.0f, 0.90f, 0.0f);
+                        const glm::mat4 previewView = glm::lookAt(
+                            previewEye, previewTarget, glm::vec3(0.0f, 1.0f, 0.0f));
+                        const glm::mat4 previewProjection = glm::perspective(
+                            glm::radians(30.0f),
+                            static_cast<float>(viewportW) / static_cast<float>(viewportH),
+                            0.1f, 20.0f);
+                        const glm::vec3 previewLight = glm::normalize(
+                            glm::vec3(-0.35f, -0.65f, 0.75f));
+                        shader.Bind();
+                        shader.SetMat4("view", previewView);
+                        shader.SetMat4("projection", previewProjection);
+                        shader.SetVec3("viewPos", previewEye);
+                        shader.SetVec3("lightDir", previewLight);
+                        shader.SetVec3("sunColor", sky.sunColor);
+                        shader.SetVec3("skyColor", ambientSky);
+                        shader.SetVec3("groundColor", groundBounce);
+                        shader.SetVec3("fogColor", sky.horizonColor);
+                        shader.SetFloat("fogDensity", 0.0f);
+                        shader.SetFloat("fill", 0.20f);
+                        glm::mat4 previewShadow(0.0f);
+                        previewShadow[3] = glm::vec4(0.0f, 0.0f, 2.0f, 1.0f);
+                        shader.SetMat4("lightSpaceMatrix", previewShadow);
+                        shader.SetInt("shadowMap", 3);
+                        sunShadow.BindTexture(3);
+
+                        Material pedestal;
+                        pedestal.color = glm::vec3(0.16f, 0.20f, 0.29f);
+                        pedestal.specStrength = 0.08f;
+                        pedestal.shininess = 28.0f;
+                        pedestal.Apply(shader);
+                        glm::mat4 pedestalModel = glm::translate(
+                            glm::mat4(1.0f), glm::vec3(0.0f, -0.07f, 0.0f));
+                        pedestalModel = glm::scale(pedestalModel, glm::vec3(2.6f, 0.14f, 2.6f));
+                        shader.SetMat4("model", pedestalModel);
+                        cube->Draw();
+
+                        Material accentPlate;
+                        accentPlate.color = glm::mix(
+                            glm::vec3(0.16f, 0.20f, 0.29f), AvatarColor(colorName), 0.45f);
+                        accentPlate.specStrength = 0.10f;
+                        accentPlate.shininess = 32.0f;
+                        accentPlate.Apply(shader);
+                        glm::mat4 plateModel = glm::translate(
+                            glm::mat4(1.0f), glm::vec3(0.0f, -0.005f, 0.0f));
+                        plateModel = glm::scale(plateModel, glm::vec3(1.7f, 0.05f, 1.7f));
+                        shader.SetMat4("model", plateModel);
+                        cube->Draw();
+
+                        avatarPreviewCharacter.SetShirtColor(AvatarColor(colorName));
+                        avatarPreviewCharacter.SetFacingYaw(avatarPreviewYaw);
+                        avatarPreviewCharacter.Draw(shader, *cube, glm::vec3(0.0f), 1.0f);
+
+                        glDisable(GL_SCISSOR_TEST);
+                        glViewport(0, 0, screenWidth, screenHeight);
+                        hud.Begin(screenWidth, screenHeight);
+                        hud.SetVerticalOffset(homeScreen ? chromeHeight : 0.0f);
+
                         hud.Rect(previewX + 14.0f, previewY + 12.0f, 92.0f, 20.0f,
                                  ui::surfaceRaised, 1.0f, 10.0f);
                         hud.DrawText("Avatar preview", previewX + 24.0f, previewY + 17.0f,
                                      10.0f, ui::textSoft);
-
-                        // Soft halo and floor shadow behind the character.
-                        hud.Rect(avatarX + 62.0f, avatarY - 2.0f, 90.0f, 90.0f,
-                                 ui::accent, 0.14f, 45.0f);
-                        hud.Rect(avatarX + 58.0f, avatarY + 214.0f, 98.0f, 16.0f,
-                                 glm::vec3(0.0f), 0.28f, 8.0f);
-
-                        hud.Rect(avatarX + 78.0f, avatarY, 58.0f, 58.0f,
-                                 glm::vec3(0.90f, 0.72f, 0.58f), 1.0f, 18.0f);
-                        hud.Rect(avatarX + 58.0f, avatarY + 62.0f, 98.0f, 102.0f,
-                                 shirtColor, 1.0f, 14.0f);
-                        const glm::vec3 skinColor(0.94f, 0.70f, 0.50f);
-                        hud.Rect(avatarX + 35.0f, avatarY + 68.0f, 23.0f, 86.0f,
-                                 skinColor, 1.0f, 10.0f);
-                        hud.Rect(avatarX + 156.0f, avatarY + 68.0f, 23.0f, 86.0f,
-                                 skinColor, 1.0f, 10.0f);
-                        hud.Rect(avatarX + 92.0f, avatarY + 20.0f, 6.0f, 8.0f,
-                                 glm::vec3(0.08f, 0.10f, 0.15f), 1.0f, 3.0f);
-                        hud.Rect(avatarX + 116.0f, avatarY + 20.0f, 6.0f, 8.0f,
-                                 glm::vec3(0.08f, 0.10f, 0.15f), 1.0f, 3.0f);
-                        hud.Rect(avatarX + 101.0f, avatarY + 39.0f, 14.0f, 4.0f,
-                                 glm::vec3(0.08f, 0.10f, 0.15f), 1.0f, 2.0f);
-                        hud.Rect(avatarX + 63.0f, avatarY + 164.0f, 38.0f, 66.0f,
-                                 glm::vec3(0.20f, 0.25f, 0.36f), 1.0f, 8.0f);
-                        hud.Rect(avatarX + 113.0f, avatarY + 164.0f, 38.0f, 66.0f,
-                                 glm::vec3(0.20f, 0.25f, 0.36f), 1.0f, 8.0f);
+                        hud.Rect(viewX - 1.0f, viewY - 1.0f, viewW + 2.0f, 1.0f,
+                                 ui::borderSoft);
+                        hud.Rect(viewX - 1.0f, viewY + viewH, viewW + 2.0f, 1.0f,
+                                 ui::borderSoft);
+                        hud.Rect(viewX - 1.0f, viewY - 1.0f, 1.0f, viewH + 2.0f,
+                                 ui::borderSoft);
+                        hud.Rect(viewX + viewW, viewY - 1.0f, 1.0f, viewH + 2.0f,
+                                 ui::borderSoft);
+                        const float rotateHintWidth =
+                            hud.TextWidth("Drag to rotate", 10.0f) + 18.0f;
+                        hud.Rect(previewX + 14.0f, previewY + previewH - 26.0f,
+                                 rotateHintWidth, 18.0f, ui::field, 0.78f, 9.0f);
+                        hud.DrawText("Drag to rotate", previewX + 23.0f,
+                                     previewY + previewH - 22.0f, 10.0f, ui::textSoft);
 
                         const float paletteX = cardStartX + contentWidth * 0.56f;
                         hud.DrawText("Choose your color", paletteX, 194.0f, 18.0f, ui::text);
