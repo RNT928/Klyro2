@@ -1,9 +1,18 @@
 #include "ApiServer.h"
 
+#include <array>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
+
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
 namespace
 {
@@ -20,6 +29,29 @@ int ReadPort(const std::string& value)
     if (consumed != value.size() || port < 1 || port > 65535)
         throw std::invalid_argument("Port must be between 1 and 65535");
     return port;
+}
+
+std::filesystem::path ExecutablePath(const char* argument)
+{
+#ifdef __linux__
+    std::array<char, 4096> buffer{};
+    const ssize_t length = readlink("/proc/self/exe", buffer.data(), buffer.size());
+    if (length > 0)
+    {
+        std::string raw(buffer.data(), static_cast<size_t>(length));
+        static constexpr std::string_view deletedSuffix = " (deleted)";
+        if (raw.size() > deletedSuffix.size() &&
+            raw.compare(raw.size() - deletedSuffix.size(), deletedSuffix.size(),
+                        deletedSuffix) == 0)
+            raw.resize(raw.size() - deletedSuffix.size());
+        return std::filesystem::path(raw);
+    }
+#endif
+    if (!argument || !*argument)
+        return {};
+    std::error_code error;
+    const auto path = std::filesystem::absolute(argument, error);
+    return error ? std::filesystem::path() : path;
 }
 }
 
@@ -70,8 +102,25 @@ int main(int argc, char** argv)
                 throw std::invalid_argument("Unknown option: " + argument);
         }
 
-        return RunApiServer(host, port, database, migrations, assets, web,
-                            publicBaseUrl, deviceSecret, telemetrySecret);
+        const std::filesystem::path executablePath =
+            ExecutablePath(argc > 0 ? argv[0] : "");
+        const int status = RunApiServer(host, port, database, migrations, assets, web,
+                                        publicBaseUrl, deviceSecret, telemetrySecret,
+                                        executablePath);
+#ifndef _WIN32
+        if (status == kApiServerReloadExitCode && !executablePath.empty())
+        {
+            std::vector<char*> arguments;
+            arguments.reserve(static_cast<size_t>(argc) + 1);
+            for (int index = 0; index < argc; ++index)
+                arguments.push_back(argv[index]);
+            arguments.push_back(nullptr);
+            execv(executablePath.c_str(), arguments.data());
+            std::cerr << "klyro-backend: could not reload: " << std::strerror(errno) << '\n';
+            return 1;
+        }
+#endif
+        return status;
     }
     catch (const std::exception& exception)
     {
