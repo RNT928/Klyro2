@@ -784,8 +784,8 @@ void SendHtmlPage(const std::string& page, httplib::Response& response)
     response.set_header("Content-Security-Policy",
                         "default-src 'self'; img-src 'self' https: data:; "
                         "style-src 'self' 'unsafe-inline'; "
-                        "script-src 'self' 'unsafe-inline'; connect-src 'self'; "
-                        "base-uri 'none'; frame-ancestors 'none'");
+                        "script-src 'self' 'unsafe-inline'; worker-src 'self' blob:; "
+                        "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'");
     response.set_content(page, "text/html; charset=utf-8");
 }
 

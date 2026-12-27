@@ -1612,6 +1612,7 @@ with tempfile.TemporaryDirectory(prefix="klyro-backend-test-") as data_dir:
         # ---------- Browser auth pages and Klyro Captcha ----------
         status, login_page, headers = raw_request(base, "/login")
         assert status == 200 and "text/html" in headers.get("content-type", ""), (status, headers)
+        assert "worker-src 'self' blob:" in headers.get("content-security-policy", ""), headers
         assert "Klyro | Sign in or create an account" in login_page and 'id="login-form"' in login_page, login_page[:300]
         assert "/auth.js" in login_page and "/klyro-captcha.js" in login_page and 'href="/signup"' in login_page, login_page[:500]
         status, signup_page, _ = raw_request(base, "/signup")

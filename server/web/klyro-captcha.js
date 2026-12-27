@@ -3076,8 +3076,64 @@
           fn(value);
         };
 
+        // Solve on the main thread when workers are unavailable, for example
+        // when a page Content-Security-Policy blocks blob: workers.
+        let fallbackStarted = false;
+        const solveOnMainThread = () => {
+          if (settled) return;
+          const prefix = this.challenge.prefix;
+          const difficulty = this.challenge.difficulty;
+          const target = '0'.repeat(difficulty);
+          const inputPrefix = signalsHash ? prefix + ':' + signalsHash : prefix;
+          const startTime = performance.now();
+          let nonce = 0;
+          let iterations = 0;
+
+          const step = async () => {
+            if (settled || generation !== this.generation) return;
+            try {
+              for (let i = 0; i < 2000; i++) {
+                const hash = await sha256(inputPrefix + ':' + nonce);
+                iterations++;
+                if (hash.startsWith(target)) {
+                  this.solution = {
+                    challengeId: this.challenge.challengeId,
+                    nonce,
+                    hash,
+                    iterations,
+                    duration: performance.now() - startTime,
+                    difficulty,
+                    signalsHash: signalsHash || null,
+                    local: this.challenge.local || false
+                  };
+                  finish(resolve, this.solution);
+                  return;
+                }
+                nonce++;
+                if (settled || generation !== this.generation) return;
+              }
+              setTimeout(step, 0);
+            } catch (e) {
+              finish(reject, e);
+            }
+          };
+          step();
+        };
+        const fallbackToMainThread = () => {
+          if (fallbackStarted || settled) return;
+          fallbackStarted = true;
+          this._terminateWorkers();
+          solveOnMainThread();
+        };
+
         for (let i = 0; i < threads; i++) {
-          const worker = this._createWorker();
+          let worker = null;
+          try {
+            worker = this._createWorker();
+          } catch (_) {
+            worker = null;
+          }
+          if (!worker) continue;
 
           worker.onmessage = (e) => {
             if (e.data.found) {
@@ -3101,21 +3157,25 @@
             // Progress updates can be used for UI if needed
           };
 
-          worker.onerror = (e) => {
-            finish(reject, e);
+          worker.onerror = () => {
+            fallbackToMainThread();
           };
 
-          worker.postMessage({
-            prefix: this.challenge.prefix,
-            difficulty: this.challenge.difficulty,
-            signalsHash: signalsHash || null,
-            startNonce: i,
-            stride: threads,
-            batchSize: 5000
-          });
-
           this.workers.push(worker);
+          try {
+            worker.postMessage({
+              prefix: this.challenge.prefix,
+              difficulty: this.challenge.difficulty,
+              signalsHash: signalsHash || null,
+              startNonce: i,
+              stride: threads,
+              batchSize: 5000
+            });
+          } catch (_) {
+            fallbackToMainThread();
+          }
         }
+        if (this.workers.length === 0) fallbackToMainThread();
       });
 
       return this.solvePromise;
