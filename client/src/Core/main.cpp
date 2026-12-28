@@ -1627,6 +1627,22 @@ static int RunApp()
 
         glm::vec2 mousePosition = window.GetMousePosition();
         const glm::vec2 chromeMousePosition = mousePosition;
+        // The Esc menu is a pop-up window that grows in with a small bounce.
+        static double menuOpenedAt = -1.0;
+        if (!menuOpen) menuOpenedAt = -1.0;
+        else if (menuOpenedAt < 0.0) menuOpenedAt = ui::Now();
+        const float popTime = menuOpen
+            ? std::min(1.0f, static_cast<float>((ui::Now() - menuOpenedAt) / 0.30)) : 1.0f;
+        const float back = popTime - 1.0f;
+        const float popEase = 1.0f + 2.70f * back * back * back + 1.70f * back * back;
+        const float popScale = 0.86f * (0.80f + 0.20f * popEase);
+        if (menuOpen)
+        {
+            int popW = 0, popH = 0;
+            glfwGetFramebufferSize(glfwGetCurrentContext(), &popW, &popH);
+            const glm::vec2 pivot(popW * 0.5f, popH * 0.5f);
+            mousePosition = pivot + (mousePosition - pivot) / popScale;
+        }
         glm::vec2 mouseDelta = window.GetMouseDelta();
         bool mouseDown = window.IsMouseButtonDown(GLFW_MOUSE_BUTTON_LEFT);
         bool mousePressed = mouseDown && !mouseWasDown;
@@ -4439,7 +4455,12 @@ static int RunApp()
             if (menuOpen)
             {
                 hud.Rect(0.0f, 0.0f, static_cast<float>(screenWidth),
-                         static_cast<float>(screenHeight), ui::bg, 0.95f);
+                         static_cast<float>(screenHeight), glm::vec3(0.0f), 0.60f * popTime);
+                hud.SetPop(popScale);
+                hud.Rect(-6.0f, 6.0f, screenWidth + 12.0f, screenHeight + 12.0f,
+                         glm::vec3(0.0f), 0.35f, 26.0f);
+                hud.Rect(0.0f, 0.0f, static_cast<float>(screenWidth),
+                         static_cast<float>(screenHeight), ui::bg, 1.0f, 20.0f);
                 hud.Rect(static_cast<float>(screenWidth) - 460.0f * ui,
                          -220.0f * ui, 640.0f * ui, 520.0f * ui, ui::accent,
                          0.05f, 260.0f * ui);
@@ -4976,6 +4997,7 @@ static int RunApp()
                                  11.0f * ui,
                                  pageStatusIsError ? ui::danger : ui::success);
                 }
+                hud.SetPop(1.0f);
             }
 
             // ---- The two buttons, top left ----
@@ -5099,7 +5121,9 @@ static int RunApp()
             // Deep navy backdrop with two soft colour blooms.
             hud.Rect(0.0f, 0.0f, static_cast<float>(screenWidth),
                      static_cast<float>(screenHeight), ui::bg);
-            hud.Rect(-170.0f, -220.0f, 560.0f, 560.0f, ui::accent, 0.08f, 280.0f);
+            hud.Rect(-170.0f + 90.0f * static_cast<float>(std::sin(ui::Now() * 0.35)),
+                     -220.0f + 60.0f * static_cast<float>(std::cos(ui::Now() * 0.27)),
+                     560.0f, 560.0f, ui::accent, 0.10f, 280.0f);
             hud.Rect(static_cast<float>(screenWidth) - 330.0f,
                      static_cast<float>(screenHeight) - 290.0f, 520.0f, 520.0f,
                      glm::vec3(0.45f, 0.36f, 0.92f), 0.07f, 260.0f);
@@ -6532,6 +6556,10 @@ static int RunApp()
                        ui::Tone::Normal, false, 13.0f, 10.0f);
         }
 #endif
+
+        if (homeScreen)
+            ui::PageFade(hud, activePage, cardStartX, 132.0f, contentWidth,
+                         static_cast<float>(screenHeight));
 
         hud.SetVerticalOffset(0.0f);
 #ifdef _WIN32
