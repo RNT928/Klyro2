@@ -375,7 +375,7 @@ std::array<Character::Part, Character::PartCount> Character::BuildParts(
         parts[index++] = { transform, color, alpha, specStrength, shininess };
     };
 
-    const glm::vec3 skinColor(0.94f, 0.68f, 0.43f);
+    const glm::vec3 skinColor = m_SkinColor;
     const glm::vec3 pantsColor(0.10f, 0.13f, 0.22f);
     const glm::vec3 shoeColor(0.055f, 0.065f, 0.085f);
     const glm::vec3 faceColor(0.035f, 0.035f, 0.045f);
