@@ -2,32 +2,34 @@
 // Shared look for every Klyro screen: deep navy surfaces, soft borders, one
 // blue accent, rounded controls, and small line icons drawn with Hud shapes.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <string>
+#include <unordered_map>
 
 #include "../Rendering/Hud.h"
 
 namespace ui
 {
     // ---- Palette -----------------------------------------------------------
-    inline const glm::vec3 bg(0.035f, 0.043f, 0.062f);            // page background
-    inline const glm::vec3 bgSoft(0.048f, 0.059f, 0.082f);
-    inline const glm::vec3 topbar(0.055f, 0.067f, 0.092f);
-    inline const glm::vec3 sidebar(0.043f, 0.053f, 0.074f);
-    inline const glm::vec3 surface(0.075f, 0.092f, 0.122f);       // cards
-    inline const glm::vec3 surfaceRaised(0.100f, 0.120f, 0.158f); // inputs, buttons
-    inline const glm::vec3 surfaceHover(0.128f, 0.154f, 0.200f);
-    inline const glm::vec3 field(0.048f, 0.060f, 0.084f);
-    inline const glm::vec3 border(0.135f, 0.162f, 0.214f);
-    inline const glm::vec3 borderSoft(0.100f, 0.122f, 0.164f);
-    inline const glm::vec3 accent(0.322f, 0.545f, 1.000f);
-    inline const glm::vec3 accentHover(0.420f, 0.625f, 1.000f);
-    inline const glm::vec3 accentSoft(0.145f, 0.220f, 0.380f);
+    inline const glm::vec3 bg(0.067f, 0.071f, 0.082f);            // page background
+    inline const glm::vec3 bgSoft(0.086f, 0.090f, 0.106f);
+    inline const glm::vec3 topbar(0.098f, 0.102f, 0.118f);
+    inline const glm::vec3 sidebar(0.082f, 0.086f, 0.100f);
+    inline const glm::vec3 surface(0.122f, 0.129f, 0.149f);       // cards
+    inline const glm::vec3 surfaceRaised(0.165f, 0.173f, 0.196f); // inputs, buttons
+    inline const glm::vec3 surfaceHover(0.225f, 0.235f, 0.265f);
+    inline const glm::vec3 field(0.090f, 0.094f, 0.110f);
+    inline const glm::vec3 border(0.215f, 0.225f, 0.255f);
+    inline const glm::vec3 borderSoft(0.165f, 0.173f, 0.196f);
+    inline const glm::vec3 accent(0.200f, 0.370f, 1.000f);
+    inline const glm::vec3 accentHover(0.310f, 0.470f, 1.000f);
+    inline const glm::vec3 accentSoft(0.150f, 0.210f, 0.420f);
     inline const glm::vec3 accentInk(0.065f, 0.095f, 0.165f);
     inline const glm::vec3 text(0.930f, 0.950f, 0.980f);
     inline const glm::vec3 textSoft(0.740f, 0.780f, 0.850f);
-    inline const glm::vec3 muted(0.520f, 0.580f, 0.680f);
-    inline const glm::vec3 faint(0.360f, 0.410f, 0.500f);
+    inline const glm::vec3 muted(0.610f, 0.630f, 0.680f);
+    inline const glm::vec3 faint(0.440f, 0.460f, 0.510f);
     inline const glm::vec3 success(0.310f, 0.820f, 0.570f);
     inline const glm::vec3 successSoft(0.100f, 0.235f, 0.175f);
     inline const glm::vec3 warning(0.960f, 0.730f, 0.370f);
@@ -43,12 +45,44 @@ namespace ui
         return mouse.x >= x && mouse.x <= x + w && mouse.y >= y && mouse.y <= y + h;
     }
 
+    // ---- Animation ---------------------------------------------------------
+    inline double Now()
+    {
+        using namespace std::chrono;
+        return duration<double>(steady_clock::now().time_since_epoch()).count();
+    }
+
+    // 0..1 hover amount that eases in and out, remembered by screen position.
+    inline float HoverAmount(float x, float y, bool hovered)
+    {
+        struct Fade { float amount; double seen; };
+        static std::unordered_map<long long, Fade> fades;
+        Fade& f = fades[static_cast<long long>(x) * 100000LL + static_cast<long long>(y)];
+        const double now = Now();
+        const float step = static_cast<float>(std::min(now - f.seen, 0.05)) * 9.0f;
+        if (now - f.seen > 0.2) f.amount = 0.0f;
+        f.amount = std::clamp(f.amount + (hovered ? step : -step), 0.0f, 1.0f);
+        f.seen = now;
+        return f.amount;
+    }
+
+    // Covers a freshly opened page and fades away, so tabs ease in.
+    inline void PageFade(Hud& hud, int page, float x, float y, float w, float h)
+    {
+        static int shown = -1;
+        static double since = 0.0;
+        if (page != shown) { shown = page; since = Now(); }
+        const float left = 1.0f - static_cast<float>((Now() - since) / 0.28);
+        if (left > 0.0f) hud.Rect(x, y, w, h, bg, left * left);
+    }
+
     // ---- Surfaces ----------------------------------------------------------
     // A 1 px border with a rounded fill inside it.
     inline void Card(Hud& hud, float x, float y, float w, float h,
                      const glm::vec3& fill = surface, float radius = 14.0f,
                      const glm::vec3& edge = border)
     {
+        hud.Rect(x, y + 4.0f, w, h, glm::vec3(0.0f), 0.22f, radius); // soft shadow
         hud.Rect(x, y, w, h, edge, 1.0f, radius);
         hud.Rect(x + 1.0f, y + 1.0f, w - 2.0f, h - 2.0f, fill, 1.0f,
                  std::max(0.0f, radius - 1.0f));
@@ -139,20 +173,21 @@ namespace ui
         if (selected)
         {
             fill = accentSoft;
-            hot = glm::vec3(accentSoft.r * 1.25f, accentSoft.g * 1.25f, accentSoft.b * 1.25f);
+            hot = accentSoft * 1.25f;
             edge = accent;
             glyph = text;
         }
-        else if (hovered)
-        {
-            fill = hot;
-            glyph = text;
-        }
+        const float t = HoverAmount(x, y, hovered);
+        fill = glm::mix(fill, hot, t);
+        glyph = glm::mix(glyph, tone == Tone::Danger ? glyph : text, t);
+        const float top = y - 2.0f * t; // lifts on hover; the click area stays put
 
-        hud.Rect(x, y, w, h, edge, 1.0f, radius);
-        hud.Rect(x + 1.0f, y + 1.0f, w - 2.0f, h - 2.0f, fill, 1.0f,
+        if (t > 0.0f)
+            hud.Rect(x, y + 3.0f, w, h, glm::vec3(0.0f), 0.30f * t, radius);
+        hud.Rect(x, top, w, h, edge, 1.0f, radius);
+        hud.Rect(x + 1.0f, top + 1.0f, w - 2.0f, h - 2.0f, fill, 1.0f,
                  std::max(0.0f, radius - 1.0f));
-        hud.DrawTextCentered(label, x + w * 0.5f, y + (h - fontSize) * 0.5f,
+        hud.DrawTextCentered(label, x + w * 0.5f, top + (h - fontSize) * 0.5f,
                              fontSize, glyph);
     }
 
