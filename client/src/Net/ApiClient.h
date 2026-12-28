@@ -15,6 +15,7 @@ struct KlyroUser
     std::string bio;
     std::string role;
     std::string avatarColor = "blue";
+    int skinTone = -1;
     long long balance = 0;
 };
 
@@ -100,6 +101,7 @@ public:
     ApiResult ClaimPlayReward();
     ApiResult UpdateProfile(const std::string& displayName, const std::string& bio);
     ApiResult UpdateAvatarColor(const std::string& color);
+    ApiResult UpdateSkinTone(int tone);
     ApiResult CreateGame(const std::string& name, const std::string& description,
                          const std::string& genre = "Custom");
 
