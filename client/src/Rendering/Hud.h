@@ -78,6 +78,12 @@ public:
 
     void SetVerticalOffset(float offset) { m_VerticalOffset = offset; }
 
+    // Scales everything drawn from now on around the screen centre.
+    void SetPop(float scale)
+    {
+        m_Shader.SetVec3("pop", glm::vec3(m_Width * 0.5f, m_Height * 0.5f, scale));
+    }
+
     // Start drawing 2D things on top of the screen
     void Begin(int width, int height)
     {
@@ -91,6 +97,7 @@ public:
         m_Shader.Bind();
         m_Shader.SetVec3("screenSize", glm::vec3(static_cast<float>(width), static_cast<float>(height), 0.0f));
         m_Shader.SetInt("textMode", 0);
+        m_Shader.SetVec3("pop", glm::vec3(0.0f, 0.0f, 1.0f));
         m_TextMode = false;
         glBindVertexArray(m_VAO);
     }
