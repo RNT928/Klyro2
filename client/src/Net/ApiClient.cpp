@@ -244,9 +244,10 @@ void ApiClient::ParseUser(const nlohmann::json& data)
     m_CurrentUser.username = data.value("username", "");
     m_CurrentUser.displayName = data.value("displayName", "");
     m_CurrentUser.bio = data.value("bio", "");
-    m_CurrentUser.role = data.value("role", "");
+    m_CurrentUser.role = data.value("role", m_CurrentUser.role);
     m_CurrentUser.avatarColor = data.value("avatarColor", "blue");
-    m_CurrentUser.balance = data.value("balance", 0LL);
+    m_CurrentUser.balance = data.value("balance", m_CurrentUser.balance);
+    m_CurrentUser.skinTone = data.value("skinTone", -1);
 }
 
 ApiResult ApiClient::AcquireCaptchaToken(const std::string& action, int keyEvents)
@@ -850,6 +851,20 @@ ApiResult ApiClient::UpdateAvatarColor(const std::string& color)
         return {false, 0, "Not logged in", nlohmann::json::object()};
     ApiResult result = Request("PATCH", "/api/v1/users/" + std::to_string(m_CurrentUser.id),
                                {{"avatarColor", color}}, true);
+    if (result.ok)
+        ParseUser(result.data);
+    return result;
+}
+
+ApiResult ApiClient::UpdateSkinTone(int tone)
+{
+    if (m_CurrentUser.id == 0)
+        return {false, 0, "Not logged in", nlohmann::json::object()};
+    ApiResult result = Request("PATCH", "/api/v1/users/" + std::to_string(m_CurrentUser.id),
+                               {{"skinTone", tone}}, true);
+    // An older server ignores the field and still answers OK.
+    if (result.ok && !result.data.contains("skinTone"))
+        return {false, result.status, "Update the server to save skin tones", result.data};
     if (result.ok)
         ParseUser(result.data);
     return result;
