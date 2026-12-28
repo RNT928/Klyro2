@@ -39,6 +39,7 @@
 #include "Rendering/Hud.h"
 #include "UI/UiKit.h"
 #include "UI/Marketplace.h"
+#include "UI/AvatarEditor.h"
 #include "Scene/Player.h"
 #include "Scene/Character.h"
 #include "Scene/Raycast.h"
@@ -579,6 +580,7 @@ static int RunApp()
     long long selectedMessageFriend = 0;
     bool marketplaceSelected = false;
     market::State marketState;
+    avatar::State avatarState;
     Character previewCharacter;   // 3D model on the Avatar page
     float previewYaw = 3.14159f;  // the model's front is -Z, so turn it to the camera
     std::string pageStatus;
@@ -1507,6 +1509,7 @@ static int RunApp()
                     activeGameGenre = launchGenre;
                     enterGame(spawn);
                     character.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
+                    character.SetSkinColor(avatar::SkinColor(api.CurrentUser().skinTone));
                     {
                         const ApiResult passesResult =
                             api.FetchGamePasses(activeGameId);
@@ -1723,6 +1726,7 @@ static int RunApp()
                     activeStudioScript = true;
                     enterGame(buildStudioWorld(activeStudioProject));
                     character.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
+                    character.SetSkinColor(avatar::SkinColor(api.CurrentUser().skinTone));
                 }
                 else
                 {
@@ -2563,6 +2567,7 @@ static int RunApp()
                     avatar.lastUpdate = updateTime;
                     avatar.character.SetShirtColor(AvatarColor(
                         entry.value("avatarColor", std::string("blue"))));
+                    avatar.character.SetSkinColor(::avatar::SkinColor(entry.value("skinTone", -1)));
                 }
                 else if (glm::length(nextPosition - avatar.targetPosition) > 0.01f)
                 {
@@ -3319,19 +3324,16 @@ static int RunApp()
             }
             else if (activePage == 4)
             {
-                const glm::vec2 swatchOrigin(cardStartX + contentWidth * 0.56f, 238.0f);
-                static const char* colors[] = {"blue", "purple", "green", "red"};
-                for (int i = 0; i < 4; ++i)
+                const avatar::Pick pick = avatar::Click(mousePosition,
+                    avatar::Measure(cardStartX, contentWidth,
+                        132.0f + std::max(230.0f, static_cast<float>(screenHeight) - 206.0f)),
+                    avatarState);
+                if (pick.shirt || pick.skin != -2)
                 {
-                    const float x = swatchOrigin.x + i * 58.0f;
-                    if (mousePosition.x >= x && mousePosition.x <= x + 42.0f &&
-                        mousePosition.y >= swatchOrigin.y && mousePosition.y <= swatchOrigin.y + 42.0f)
-                    {
-                        ApiResult result = api.UpdateAvatarColor(colors[i]);
-                        pageStatus = result.ok ? "Avatar appearance saved" : result.message;
-                        pageStatusIsError = !result.ok;
-                        break;
-                    }
+                    const ApiResult result = pick.shirt ? api.UpdateAvatarColor(pick.shirt)
+                                                        : api.UpdateSkinTone(pick.skin);
+                    pageStatus = result.ok ? "Avatar appearance saved" : result.message;
+                    pageStatusIsError = !result.ok;
                 }
             }
             else if (activePage == 5)
@@ -3640,6 +3642,7 @@ static int RunApp()
                             enterGame(buildStudioWorld(activeStudioProject));
                             character.SetShirtColor(
                                 AvatarColor(api.CurrentUser().avatarColor));
+                            character.SetSkinColor(avatar::SkinColor(api.CurrentUser().skinTone));
                         }
                     }
                 }
@@ -5868,38 +5871,9 @@ static int RunApp()
                         hud.DrawText("Drag to rotate", cardStartX + 36.0f,
                                      148.0f + previewH - 24.0f, 11.0f, ui::muted);
 
-                        const float paletteX = cardStartX + contentWidth * 0.56f;
-                        hud.DrawText("Choose your color", paletteX, 194.0f, 18.0f, ui::text);
-                        hud.DrawText("Shown on your character in every game.",
-                                     paletteX, 220.0f, 12.0f, ui::muted);
-                        const char* colorLabels[] = {"Blue", "Purple", "Green", "Red"};
-                        const glm::vec3 colors[] = {
-                            glm::vec3(0.28f, 0.48f, 0.90f),
-                            glm::vec3(0.60f, 0.34f, 0.83f),
-                            glm::vec3(0.26f, 0.68f, 0.42f),
-                            glm::vec3(0.84f, 0.30f, 0.30f),
-                        };
-                        for (int i = 0; i < 4; ++i)
-                        {
-                            const float x = paletteX + i * 58.0f;
-                            const bool selected = colorName == std::string(
-                                i == 0 ? "blue" : i == 1 ? "purple" : i == 2 ? "green" : "red");
-                            if (selected)
-                            {
-                                hud.Rect(x - 4.0f, 234.0f, 50.0f, 50.0f, ui::accent,
-                                         1.0f, 15.0f);
-                                hud.Rect(x - 1.0f, 237.0f, 44.0f, 44.0f, ui::surface,
-                                         1.0f, 12.0f);
-                            }
-                            hud.Rect(x, 238.0f, 42.0f, 42.0f, colors[i], 1.0f, 10.0f);
-                            if (selected)
-                                ui::DrawIcon(hud, ui::Icon::Check, x + 21.0f, 259.0f,
-                                             18.0f, glm::vec3(1.0f), colors[i]);
-                            hud.DrawText(colorLabels[i], x - 1.0f, 294.0f, 12.0f,
-                                         selected ? ui::text : ui::muted);
-                        }
-                        hud.DrawText("Your choice is saved to your account.",
-                                     paletteX, 342.0f, 12.5f, ui::muted);
+                        avatar::Draw(hud, mousePosition,
+                            avatar::Measure(cardStartX, contentWidth, 132.0f + pageCardHeight),
+                            avatarState, api.CurrentUser().skinTone, colorName, pageInventory);
                     }
                     else if (activePage == 5)
                     {
@@ -6577,6 +6551,7 @@ static int RunApp()
                 previewYaw += mouseDelta.x * 0.01f;
 
             previewCharacter.SetShirtColor(AvatarColor(api.CurrentUser().avatarColor));
+            previewCharacter.SetSkinColor(avatar::SkinColor(api.CurrentUser().skinTone));
             previewCharacter.SetFacingYaw(previewYaw);
             previewCharacter.Update(glm::vec3(0.0f), deltaTime, true);
 
